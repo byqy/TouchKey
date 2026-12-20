@@ -7,7 +7,6 @@ DefaultDirName={localappdata}\TouchKey
 DefaultGroupName=TouchKey
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist
@@ -73,17 +72,25 @@ procedure CloseRunningTouchKey();
 var
   Hwnd: HWND;
   Retries: Integer;
+  ResultCode: Integer;
 begin
   Hwnd := FindWindowByClassName(HOST_CLASS_NAME);
   if Hwnd <> 0 then
-  begin
     PostMessage(Hwnd, WM_CLOSE, 0, 0);
-    for Retries := 1 to 20 do
-    begin
-      Sleep(100);
-      if FindWindowByClassName(HOST_CLASS_NAME) = 0 then
-        Break;
-    end;
+
+  for Retries := 1 to 40 do
+  begin
+    if (FindWindowByClassName(HOST_CLASS_NAME) = 0) and
+       (not CheckForMutexes('Local\TouchKey_SingleInstance_Mutex')) then
+      Break;
+    Sleep(100);
+  end;
+
+  if (FindWindowByClassName(HOST_CLASS_NAME) <> 0) or
+     CheckForMutexes('Local\TouchKey_SingleInstance_Mutex') then
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM TouchKey.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(300);
   end;
 end;
 

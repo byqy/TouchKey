@@ -73,9 +73,16 @@ void TestBuiltinShapesWithJitterAndTilt() {
         BuiltinShapeType::ShapeO,
         BuiltinShapeType::ShapeV,
         BuiltinShapeType::ShapeC,
-        BuiltinShapeType::ShapeW
+        BuiltinShapeType::ShapeW,
+        BuiltinShapeType::ChevronRight,
+        BuiltinShapeType::ChevronLeft,
+        BuiltinShapeType::Caret,
+        BuiltinShapeType::ShapeM
     };
-    const char* names[kBuiltinShapeCount] = {"ShapeS", "ShapeZ", "ShapeL", "ShapeO", "ShapeV", "ShapeC", "ShapeW"};
+    const char* names[kBuiltinShapeCount] = {
+        "ShapeS", "ShapeZ", "ShapeL", "ShapeO", "ShapeV", "ShapeC", "ShapeW",
+        "ChevronRight", "ChevronLeft", "Caret", "ShapeM"
+    };
 
     bool crossConfusionOk = true;
     std::string worstDetail;
@@ -111,7 +118,7 @@ void TestBuiltinShapesWithJitterAndTilt() {
             }
         }
     }
-    Check(crossConfusionOk, "7x7 built-in shape pairwise cross-confusion (<0.75)", worstDetail);
+    Check(crossConfusionOk, "11x11 built-in shape pairwise cross-confusion (<0.75)", worstDetail);
 }
 
 void TestFalsePositiveRejection() {
@@ -360,158 +367,39 @@ void TestConfigJsonRoundTrip() {
           loaded.rules[0].commandPath == r.commandPath &&
           loaded.rules[0].commandArgs == r.commandArgs,
           "Config JSON rule fields & escaping match");
-
-    // Round-trip EdgeNavigation rule with fingerCount = 1
-    AppConfig edgeCfg;
-    GestureRule er;
-    er.id = 9;
-    er.name = L"左边缘返回";
-    er.enabled = true;
-    er.fingerCount = 1;
-    er.kind = GestureKind::EdgeNavigation;
-    er.edgeGesture = EdgeGestureType::BottomSwipeUpHold;
-    er.actionType = ActionType::Hotkey;
-    er.hotkey = {false, false, false, true, 0x09};
-    edgeCfg.rules.push_back(er);
-
-    AppConfig edgeLoaded;
-    std::wstring edgeErr;
-    const bool edgeOk = DeserializeConfigJson(SerializeConfigJson(edgeCfg), edgeLoaded, edgeErr);
-    Check(edgeOk && edgeLoaded.rules.size() == 1 &&
-          edgeLoaded.rules[0].fingerCount == 1 &&
-          edgeLoaded.rules[0].kind == GestureKind::EdgeNavigation &&
-          edgeLoaded.rules[0].edgeGesture == EdgeGestureType::BottomSwipeUpHold,
-          "Config JSON EdgeNavigation round-trip matches");
 }
 
-CompletedStroke RunSingleFingerStroke(float aspect,
-                                      const std::vector<std::pair<uint64_t, Point2D>>& samples,
-                                      uint64_t liftTimestampMs,
-                                      bool& outEmitted) {
-    MultiTouchStrokeTracker tracker;
-    CompletedStroke completed;
-    outEmitted = false;
-    for (const auto& s : samples) {
-        TouchFrame f;
-        f.timestampMs = s.first;
-        f.aspectRatio = aspect;
-        f.contacts = {{1, s.second.x * aspect, s.second.y}};
-        if (tracker.PushFrame(f, completed)) {
-            outEmitted = true;
-        }
-    }
-    TouchFrame up;
-    up.timestampMs = liftTimestampMs;
-    up.aspectRatio = aspect;
-    if (tracker.PushFrame(up, completed)) {
-        outEmitted = true;
-    }
-    return completed;
-}
-
-void TestEdgeNavigationGestures() {
-    constexpr float kAspect = 16.0f / 9.0f;
-    bool emitted = false;
-    EdgeGestureType edge = EdgeGestureType::LeftSwipeRight;
-    float straight = 0.0f;
-
-    // 1. Left edge swipe right
-    auto cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.01f, 0.50f}}, {120, {0.05f, 0.50f}}, {140, {0.10f, 0.50f}}, {160, {0.15f, 0.51f}}
-    }, 170, emitted);
-    Check(emitted && ClassifyEdgeGesture(cs, edge, straight) && edge == EdgeGestureType::LeftSwipeRight,
-          "Edge LeftSwipeRight");
-
-    // 2. Right edge swipe left
-    cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.99f, 0.45f}}, {120, {0.94f, 0.45f}}, {140, {0.89f, 0.45f}}, {160, {0.84f, 0.46f}}
-    }, 170, emitted);
-    Check(emitted && ClassifyEdgeGesture(cs, edge, straight) && edge == EdgeGestureType::RightSwipeLeft,
-          "Edge RightSwipeLeft");
-
-    // 3. Bottom edge quick swipe up
-    cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.50f, 0.99f}}, {120, {0.50f, 0.90f}}, {140, {0.50f, 0.80f}}, {160, {0.50f, 0.72f}}
-    }, 175, emitted);
-    Check(emitted && ClassifyEdgeGesture(cs, edge, straight) && edge == EdgeGestureType::BottomSwipeUp,
-          "Edge BottomSwipeUp");
-
-    // 4. Bottom edge swipe up and hold (simulate HID suppressing packets while finger stays stationary!)
-    cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.50f, 0.99f}}, {130, {0.50f, 0.88f}}, {170, {0.50f, 0.78f}}, {200, {0.50f, 0.72f}}
-    }, 480, emitted);
-    Check(emitted && ClassifyEdgeGesture(cs, edge, straight) && edge == EdgeGestureType::BottomSwipeUpHold,
-          "Edge BottomSwipeUpHold (HID stationary suppression)",
-          "endHoldMs=" + std::to_string(cs.endHoldMs));
-
-    // 5. Bottom edge swipe left
-    cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.60f, 0.98f}}, {120, {0.54f, 0.98f}}, {140, {0.48f, 0.98f}}, {160, {0.42f, 0.97f}}
-    }, 175, emitted);
-    Check(emitted && ClassifyEdgeGesture(cs, edge, straight) && edge == EdgeGestureType::BottomSwipeLeft,
-          "Edge BottomSwipeLeft");
-
-    // 6. Bottom edge swipe right
-    cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.40f, 0.98f}}, {120, {0.46f, 0.98f}}, {140, {0.52f, 0.98f}}, {160, {0.58f, 0.97f}}
-    }, 175, emitted);
-    Check(emitted && ClassifyEdgeGesture(cs, edge, straight) && edge == EdgeGestureType::BottomSwipeRight,
-          "Edge BottomSwipeRight");
-
-    // 7. Top edge swipe down
-    cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.50f, 0.01f}}, {120, {0.50f, 0.08f}}, {140, {0.50f, 0.16f}}, {160, {0.50f, 0.24f}}
-    }, 175, emitted);
-    Check(emitted && ClassifyEdgeGesture(cs, edge, straight) && edge == EdgeGestureType::TopSwipeDown,
-          "Edge TopSwipeDown");
-
-    // 8. Middle-screen single-finger swipe MUST NOT emit or match
-    cs = RunSingleFingerStroke(kAspect, {
-        {100, {0.30f, 0.50f}}, {120, {0.40f, 0.50f}}, {140, {0.50f, 0.50f}}, {160, {0.60f, 0.50f}}
-    }, 175, emitted);
-    Check(!emitted, "Middle-screen single-finger swipe ignored");
-
-    // 9. App-specific EdgeNavigation rule overrides global rule
-    GestureRule gRule;
-    gRule.id = 1;
-    gRule.name = L"Global Back";
-    gRule.enabled = true;
-    gRule.fingerCount = 1;
-    gRule.kind = GestureKind::EdgeNavigation;
-    gRule.edgeGesture = EdgeGestureType::LeftSwipeRight;
-
-    GestureRule aRule;
-    aRule.id = 2;
-    aRule.name = L"App Back";
-    aRule.enabled = true;
-    aRule.fingerCount = 1;
-    aRule.kind = GestureKind::EdgeNavigation;
-    aRule.edgeGesture = EdgeGestureType::LeftSwipeRight;
-    aRule.targetProcess = L"edge.exe";
-
-    auto leftCs = RunSingleFingerStroke(kAspect, {
-        {100, {0.01f, 0.50f}}, {120, {0.06f, 0.50f}}, {140, {0.12f, 0.50f}}
-    }, 155, emitted);
-    Check(EvaluateCompletedStroke(leftCs, L"edge.exe", {gRule, aRule}).ruleIndex == 1,
-          "EdgeNavigation app-specific rule beats global");
-    Check(EvaluateCompletedStroke(leftCs, L"notepad.exe", {gRule, aRule}).ruleIndex == 0,
-          "EdgeNavigation wrong app falls back to global");
+void TestLegacyEdgeConfigMigration() {
+    const std::string legacyJson =
+        "{"
+        "\"enabled\":true,"
+        "\"rules\":["
+        "{\"id\":1,\"name\":\"旧边缘\",\"enabled\":true,\"fingerCount\":1,\"kind\":3,\"edgeGesture\":1,\"triggerChannel\":0},"
+        "{\"id\":2,\"name\":\"保留规则\",\"enabled\":true,\"fingerCount\":1,\"kind\":1,\"builtinShape\":2,\"triggerChannel\":3,\"actionType\":0,\"hotkey\":{\"win\":true,\"vk\":76}}"
+        "]"
+        "}";
+    AppConfig loaded;
+    std::wstring err;
+    const bool ok = DeserializeConfigJson(legacyJson, loaded, err);
+    Check(ok && loaded.rules.size() == 1 && loaded.rules[0].id == 2 &&
+          loaded.rules[0].kind == GestureKind::BuiltinShape &&
+          loaded.rules[0].builtinShape == BuiltinShapeType::ShapeL,
+          "Legacy kind=3 EdgeNavigation rule is skipped silently on JSON load");
 }
 
 void TestCommonPresetsAndDefaults() {
     AppConfig cfg;
     PopulateFirstRunDefaultRules(cfg);
-    Check(cfg.rules.size() == 12, "First-run defaults populate 12 core rules",
+    Check(cfg.rules.size() == 18, "First-run defaults populate 18 core rules",
           "count=" + std::to_string(cfg.rules.size()));
 
-    // Verify all 12 defaults are mutually distinct and include Green 1-finger O cheat-sheet,
-    // Red 1-finger Up touch keyboard, and Red 1-finger Down virtual touchpad.
+    // Verify all 18 defaults are mutually distinct and include key actions.
     bool zeroConflict = true;
     bool hasCheatSheetToggle = false;
     bool hasRedTouchKb = false;
     bool hasRedVirtualTouchpad = false;
-    int defaultColorCount = 0;
-    int defaultDirectCount = 0;
+    bool hasRedChevronRight = false;
+    int defaultGreen = 0, defaultYellow = 0, defaultRed = 0, defaultDirect = 0;
     for (size_t i = 0; i < cfg.rules.size(); ++i) {
         const auto& r = cfg.rules[i];
         AppConfig others;
@@ -521,8 +409,11 @@ void TestCommonPresetsAndDefaults() {
         if (HasSameGestureAndScope(others, r)) {
             zeroConflict = false;
         }
-        if (r.triggerChannel == TriggerChannel::None) ++defaultDirectCount;
-        else ++defaultColorCount;
+        if (r.triggerChannel == TriggerChannel::Green) ++defaultGreen;
+        else if (r.triggerChannel == TriggerChannel::Yellow) ++defaultYellow;
+        else if (r.triggerChannel == TriggerChannel::Red) ++defaultRed;
+        else ++defaultDirect;
+
         if (r.actionType == ActionType::ToggleCheatSheet &&
             r.triggerChannel == TriggerChannel::Green &&
             r.fingerCount == 1 &&
@@ -544,41 +435,47 @@ void TestCommonPresetsAndDefaults() {
             r.direction == DirectionType::Down) {
             hasRedVirtualTouchpad = true;
         }
+        if (r.triggerChannel == TriggerChannel::Red &&
+            r.fingerCount == 1 &&
+            r.kind == GestureKind::BuiltinShape &&
+            r.builtinShape == BuiltinShapeType::ChevronRight) {
+            hasRedChevronRight = true;
+        }
     }
     Check(zeroConflict, "First-run defaults have zero internal gesture conflicts");
-    Check(defaultColorCount == 12 && defaultDirectCount == 0,
-          "First-run defaults comprise 12 color-channel rules",
-          "color=" + std::to_string(defaultColorCount) + " direct=" + std::to_string(defaultDirectCount));
+    Check(defaultGreen == 7 && defaultYellow == 5 && defaultRed == 6 && defaultDirect == 0,
+          "First-run defaults comprise Green 7 / Yellow 5 / Red 6 / Direct 0",
+          "g=" + std::to_string(defaultGreen) + " y=" + std::to_string(defaultYellow) +
+          " r=" + std::to_string(defaultRed) + " d=" + std::to_string(defaultDirect));
     Check(hasCheatSheetToggle, "First-run defaults include Green 1-finger O cheat-sheet toggle");
-    Check(hasRedTouchKb && hasRedVirtualTouchpad,
-          "First-run defaults include Red Up touch keyboard and Red Down virtual touchpad");
+    Check(hasRedTouchKb && hasRedVirtualTouchpad && hasRedChevronRight,
+          "First-run defaults include Red Up touch keyboard, Red Down virtual touchpad, and Red ChevronRight");
 
-    // Verify AddSelectedPresets deduplicates cleanly.
+    // Verify AddSelectedPresets deduplicates cleanly (0=复制, 1=粘贴, 2=撤销, 3=重做, 10=手势说明悬浮窗).
     size_t skipped = 0;
-    const size_t addedDup = AddSelectedPresets(cfg, {0, 1, 2, 10, 5}, skipped);
-    Check(addedDup == 0 && skipped == 5 && cfg.rules.size() == 12,
+    const size_t addedDup = AddSelectedPresets(cfg, {0, 1, 2, 3, 10}, skipped);
+    Check(addedDup == 0 && skipped == 5 && cfg.rules.size() == 18,
           "AddSelectedPresets skips duplicate gestures cleanly");
 
-    // Adding a new preset succeeds while skipping duplicates.
-    const size_t addedMix = AddSelectedPresets(cfg, {0, 4}, skipped); // 0=复制(dup), 4=保存(new)
-    Check(addedMix == 1 && skipped == 1 && cfg.rules.size() == 13,
+    // Adding a mix succeeds for new preset (4=全选) while skipping duplicate (0=复制).
+    const size_t addedMix = AddSelectedPresets(cfg, {0, 4}, skipped);
+    Check(addedMix == 1 && skipped == 1 && cfg.rules.size() == 19,
           "AddSelectedPresets adds new preset and skips duplicate");
 
-    // Verify deduplicated 28-rule catalog breakdown and zero duplicate names.
+    // Verify redesigned 37-rule catalog breakdown and zero duplicate names.
     const auto& catalog = GetCommonPresetCatalog();
-    size_t leftEdgeIdx = catalog.size();
-    int greenCount = 0, yellowCount = 0, redCount = 0;
-    int edgeNavCount = 0;
+    size_t replaceIdx = catalog.size();
+    int greenCount = 0, yellowCount = 0, redCount = 0, directCount = 0;
     bool zeroNameDup = true;
     for (size_t i = 0; i < catalog.size(); ++i) {
         const std::wstring cat = catalog[i].category;
-        if (cat == L"绿键 · 常用编辑与方向") ++greenCount;
-        else if (cat == L"黄键 · 标签与选区截图") ++yellowCount;
-        else if (cat == L"红键 · 窗口与系统控制") ++redCount;
-        else if (cat == L"免按直触 · 手机边缘导航") {
-            ++edgeNavCount;
-            if (catalog[i].rule.edgeGesture == EdgeGestureType::LeftSwipeRight) {
-                leftEdgeIdx = i;
+        if (catalog[i].rule.triggerChannel == TriggerChannel::None) ++directCount;
+        if (cat == L"绿键 · 编辑导航与方向") ++greenCount;
+        else if (cat == L"黄键 · 标签浏览与选区") ++yellowCount;
+        else if (cat == L"红键 · 窗口与系统控制") {
+            ++redCount;
+            if (catalog[i].rule.builtinShape == BuiltinShapeType::ChevronRight) {
+                replaceIdx = i;
             }
         }
         for (size_t j = i + 1; j < catalog.size(); ++j) {
@@ -596,40 +493,42 @@ void TestCommonPresetsAndDefaults() {
             else ++quickArrows;
         }
     }
-    Check(catalog.size() == 28 && greenCount == 10 && yellowCount == 8 && redCount == 4 &&
-          edgeNavCount == 6 && zeroNameDup &&
+    Check(catalog.size() == 37 && greenCount == 15 && yellowCount == 12 && redCount == 10 &&
+          directCount == 0 && zeroNameDup &&
           quickArrows == 4 && quickShiftArrows == 4,
-          "Deduplicated 28-rule catalog breakdown and quick arrows verified",
+          "Redesigned 37-rule catalog breakdown (15/12/10, 0 direct) and quick arrows verified",
           "cat=" + std::to_string(catalog.size()) + " g=" + std::to_string(greenCount) +
           " y=" + std::to_string(yellowCount) + " r=" + std::to_string(redCount) +
-          " edge=" + std::to_string(edgeNavCount));
+          " d=" + std::to_string(directCount));
 
-    // Verify replaceConflicts=true overwrites a conflicting user rule in-place (LeftSwipeRight).
-    if (leftEdgeIdx < catalog.size()) {
+    // Verify replaceConflicts=true overwrites a conflicting user rule in-place (Red ChevronRight).
+    if (replaceIdx < catalog.size()) {
         AppConfig conflictCfg;
         GestureRule existing;
         existing.id = conflictCfg.nextRuleId++;
-        existing.name = L"旧左边缘规则";
+        existing.name = L"旧右尖角规则";
         existing.enabled = true;
         existing.fingerCount = 1;
-        existing.kind = GestureKind::EdgeNavigation;
-        existing.edgeGesture = EdgeGestureType::LeftSwipeRight;
+        existing.triggerChannel = TriggerChannel::Red;
+        existing.kind = GestureKind::BuiltinShape;
+        existing.builtinShape = BuiltinShapeType::ChevronRight;
         conflictCfg.rules.push_back(existing);
         const size_t beforeCount = conflictCfg.rules.size();
         size_t repSkipped = 0;
-        const size_t repAdded = AddSelectedPresets(conflictCfg, {leftEdgeIdx}, repSkipped, true);
+        const size_t repAdded = AddSelectedPresets(conflictCfg, {replaceIdx}, repSkipped, true);
         bool replacedOk = false;
         for (const auto& r : conflictCfg.rules) {
-            if (r.kind == GestureKind::EdgeNavigation &&
-                r.edgeGesture == EdgeGestureType::LeftSwipeRight &&
-                r.name == L"左边缘返回") {
+            if (r.triggerChannel == TriggerChannel::Red &&
+                r.kind == GestureKind::BuiltinShape &&
+                r.builtinShape == BuiltinShapeType::ChevronRight &&
+                r.name == L"下一应用") {
                 replacedOk = true;
             }
         }
         Check(repAdded == 1 && repSkipped == 0 && conflictCfg.rules.size() == beforeCount && replacedOk,
               "AddSelectedPresets with replaceConflicts=true replaces matching gesture");
     } else {
-        Check(false, "Locate LeftSwipeRight edge preset index");
+        Check(false, "Locate Red ChevronRight preset index");
     }
 }
 
@@ -1300,6 +1199,138 @@ void TestVirtualTouchpadWindowMatching() {
 
 } // namespace
 
+void TestNewShapesAndFullCrossConfusion() {
+    auto scoreAgainst = [](const std::vector<Point2D>& drawn, BuiltinShapeType shape, bool rev) {
+        const auto norm = NormalizeTemplate(drawn);
+        const float aspect = ComputeAspectRatio(drawn);
+        float best = 0.0f;
+        for (const auto& tpl : GetBuiltinShapeVariants(shape, rev)) {
+            const float sc = MatchShapeScore(norm, tpl, true, aspect);
+            if (sc > best) best = sc;
+        }
+        return best;
+    };
+
+    // 1. IsBuiltinShapeReversible breakdown (7 reversible, 4 non-reversible).
+    int revCount = 0;
+    int nonRevCount = 0;
+    for (int i = 0; i < kBuiltinShapeCount; ++i) {
+        if (IsBuiltinShapeReversible(static_cast<BuiltinShapeType>(i))) ++revCount;
+        else ++nonRevCount;
+    }
+    Check(kBuiltinShapeCount == 11 && revCount == 7 && nonRevCount == 4,
+          "IsBuiltinShapeReversible returns 7 reversible and 4 non-reversible shapes",
+          "total=" + std::to_string(kBuiltinShapeCount) + " rev=" + std::to_string(revCount));
+
+    // 2. All 4 new shapes recognize cleanly with jitter and tilt.
+    const BuiltinShapeType newShapes[] = {
+        BuiltinShapeType::ChevronRight,
+        BuiltinShapeType::ChevronLeft,
+        BuiltinShapeType::Caret,
+        BuiltinShapeType::ShapeM
+    };
+    const char* newNames[] = {
+        "ChevronRight", "ChevronLeft", "Caret", "ShapeM"
+    };
+    bool newOk = true;
+    std::string newFail;
+    for (size_t i = 0; i < 4; ++i) {
+        const auto drawn = TransformStroke(GetBuiltinShapeRaw(newShapes[i], false),
+                                           0.34f, (i % 2 == 0) ? 10.0f : -10.0f, 0.75f, 0.5f, 0.003f);
+        const float sc = scoreAgainst(drawn, newShapes[i], false);
+        if (sc < 0.72f) {
+            newOk = false;
+            newFail += std::string(newNames[i]) + "=" + std::to_string(sc) + "; ";
+        }
+    }
+    Check(newOk, "All 4 new built-in shapes match cleanly with jitter and tilt (>=0.72)", newFail);
+
+    // 3. Full 18x18 cross-confusion matrix across 11 forward + 7 reversible shapes.
+    struct Entry {
+        BuiltinShapeType shape;
+        bool reversed;
+        const char* name;
+    };
+    const std::vector<Entry> allEntries = {
+        {BuiltinShapeType::ShapeS, false, "S"},
+        {BuiltinShapeType::ShapeZ, false, "Z"},
+        {BuiltinShapeType::ShapeL, false, "L"},
+        {BuiltinShapeType::ShapeO, false, "O"},
+        {BuiltinShapeType::ShapeV, false, "V"},
+        {BuiltinShapeType::ShapeC, false, "C"},
+        {BuiltinShapeType::ShapeW, false, "W"},
+        {BuiltinShapeType::ChevronRight, false, "ChevronRight"},
+        {BuiltinShapeType::ChevronLeft, false, "ChevronLeft"},
+        {BuiltinShapeType::Caret, false, "Caret"},
+        {BuiltinShapeType::ShapeM, false, "M"},
+        {BuiltinShapeType::ShapeS, true, "revS"},
+        {BuiltinShapeType::ShapeZ, true, "revZ"},
+        {BuiltinShapeType::ShapeL, true, "revL"},
+        {BuiltinShapeType::ShapeV, true, "revV"},
+        {BuiltinShapeType::ShapeC, true, "revC"},
+        {BuiltinShapeType::ShapeW, true, "revW"},
+        {BuiltinShapeType::ShapeM, true, "revM"},
+    };
+    bool matrixOk = true;
+    std::string worst;
+    for (size_t i = 0; i < allEntries.size(); ++i) {
+        const auto drawn = TransformStroke(
+            GetBuiltinShapeRaw(allEntries[i].shape, allEntries[i].reversed),
+            0.35f, (i % 2 == 0) ? 10.0f : -10.0f, 0.8f, 0.5f, 0.002f);
+        const float selfScore = scoreAgainst(drawn, allEntries[i].shape, allEntries[i].reversed);
+        if (selfScore < 0.80f) {
+            matrixOk = false;
+            worst += std::string(allEntries[i].name) + " self=" + std::to_string(selfScore) + "; ";
+        }
+        for (size_t j = 0; j < allEntries.size(); ++j) {
+            if (i == j) continue;
+            const float off = scoreAgainst(drawn, allEntries[j].shape, allEntries[j].reversed);
+            if (off >= 0.75f) {
+                matrixOk = false;
+                worst += std::string(allEntries[i].name) + "->" + allEntries[j].name + "=" + std::to_string(off) + "; ";
+            }
+        }
+    }
+    Check(allEntries.size() == 18 && matrixOk,
+          "18x18 forward+reverse built-in shape cross-confusion (<0.75)", worst);
+
+    // 4. Straight swipes never match the 4 new shapes.
+    const std::vector<Point2D> straightRight = {{0.2f, 0.5f}, {0.35f, 0.5f}, {0.5f, 0.5f}, {0.65f, 0.5f}};
+    const std::vector<Point2D> straightLeft  = {{0.65f, 0.5f}, {0.5f, 0.5f}, {0.35f, 0.5f}, {0.2f, 0.5f}};
+    const std::vector<Point2D> straightUp    = {{0.5f, 0.7f}, {0.5f, 0.55f}, {0.5f, 0.4f}, {0.5f, 0.25f}};
+    const std::vector<Point2D> straightDown  = {{0.5f, 0.25f}, {0.5f, 0.4f}, {0.5f, 0.55f}, {0.5f, 0.7f}};
+    const std::vector<Point2D>* straights[] = {&straightRight, &straightLeft, &straightUp, &straightDown};
+    const BuiltinShapeType guarded[] = {
+        BuiltinShapeType::ChevronRight, BuiltinShapeType::ChevronLeft,
+        BuiltinShapeType::Caret, BuiltinShapeType::ShapeM
+    };
+    bool straightRejected = true;
+    for (const auto* s : straights) {
+        for (BuiltinShapeType g : guarded) {
+            if (scoreAgainst(*s, g, false) >= 0.72f) {
+                straightRejected = false;
+            }
+        }
+    }
+    Check(straightRejected, "Straight swipes reject ChevronRight, ChevronLeft, Caret, and ShapeM");
+
+    // 5. ChevronRight (>) and ChevronLeft (<) never engage ContinuousArrowController.
+    {
+        bool engaged = false;
+        const auto cr = TransformStroke(GetBuiltinShapeRaw(BuiltinShapeType::ChevronRight, false), 0.24f, 0.0f, 0.6f, 0.5f);
+        ContinuousArrowController ctl1;
+        for (size_t i = 0; i < cr.size(); ++i) {
+            if (ctl1.OnPoint(cr[i], 100 + static_cast<uint64_t>(i) * 14).engaged) engaged = true;
+        }
+        const auto cl = TransformStroke(GetBuiltinShapeRaw(BuiltinShapeType::ChevronLeft, false), 0.24f, 0.0f, 0.6f, 0.5f);
+        ContinuousArrowController ctl2;
+        for (size_t i = 0; i < cl.size(); ++i) {
+            if (ctl2.OnPoint(cl[i], 100 + static_cast<uint64_t>(i) * 14).engaged) engaged = true;
+        }
+        Check(!engaged, "ChevronRight and ChevronLeft never engage continuous arrow mode");
+    }
+}
+
 int main() {
     TestBuiltinShapesWithJitterAndTilt();
     TestFalsePositiveRejection();
@@ -1308,13 +1339,14 @@ int main() {
     TestRulePrecedenceAndCustomShape();
     TestHidFrameAssembler();
     TestConfigJsonRoundTrip();
-    TestEdgeNavigationGestures();
+    TestLegacyEdgeConfigMigration();
     TestCommonPresetsAndDefaults();
     TestCheatSheetFilteringAndCustomHint();
     TestNativeShortcutClassification();
     TestVirtualTouchpadWindowMatching();
     TestRealHandwritingAndFlicker();
     TestReverseShapesAnd13x13Matrix();
+    TestNewShapesAndFullCrossConfusion();
     TestTriggerChannelAndForceFinish();
     TestContinuousArrowAndJoystickHint();
 

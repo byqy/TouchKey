@@ -14,6 +14,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <commctrl.h>
+#include <sddl.h>
 #include <shellapi.h>
 
 #include <cstring>
@@ -532,6 +533,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         break;
     }
     case WM_CLOSE:
+        if (g_ctx.settingsHwnd && IsWindow(g_ctx.settingsHwnd)) {
+            DestroyWindow(g_ctx.settingsHwnd);
+        }
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -551,6 +555,39 @@ bool HasArg(LPWSTR cmdLine, const wchar_t* flag) {
     return cmdLine && flag && wcsstr(cmdLine, flag) != nullptr;
 }
 
+HANDLE AcquireSingleInstanceMutex(bool& outAlreadyRunning) {
+    outAlreadyRunning = false;
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES* saPtr = nullptr;
+
+    // Allow authenticated users (same user across Medium/High integrity levels) to open/check the mutex.
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;0x001F0001;;;AU)", SDDL_REVISION_1, &sd, nullptr) && sd) {
+        sa.lpSecurityDescriptor = sd;
+        saPtr = &sa;
+    }
+
+    HANDLE h = CreateMutexW(saPtr, TRUE, kSingleInstanceMutex);
+    const DWORD err = GetLastError();
+    if (sd) {
+        LocalFree(sd);
+    }
+
+    if (!h && err == ERROR_ACCESS_DENIED) {
+        outAlreadyRunning = true;
+        return nullptr;
+    }
+    if (h && err == ERROR_ALREADY_EXISTS) {
+        outAlreadyRunning = true;
+        return h;
+    }
+    return h;
+}
+
 } // namespace
 
 } // namespace touchkey
@@ -563,31 +600,33 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     const bool elevatedRestart = HasArg(lpCmdLine, L"--elevated-restart");
     const bool startMinimized = HasArg(lpCmdLine, L"--minimized");
 
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
+    bool alreadyRunning = false;
+    HANDLE mutex = AcquireSingleInstanceMutex(alreadyRunning);
+    if (alreadyRunning && elevatedRestart) {
+        // Wait up to 3s for the previous non-elevated instance to exit cleanly.
+        for (int i = 0; i < 30; ++i) {
+            Sleep(100);
+            if (mutex) {
+                CloseHandle(mutex);
+                mutex = nullptr;
+            }
+            mutex = AcquireSingleInstanceMutex(alreadyRunning);
+            if (!alreadyRunning) {
+                break;
+            }
+        }
+    }
+    if (alreadyRunning) {
+        HWND existing = FindWindowW(kHostWindowClass, nullptr);
+        if (existing) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            PostMessageW(existing, WM_TK_SHOW_SETTINGS, 0, 0);
+        }
+        if (mutex) CloseHandle(mutex);
+        return 0;
+    }
     if (!mutex) {
         return 1;
-    }
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (elevatedRestart) {
-            // Wait briefly for the previous non-elevated instance to exit.
-            for (int i = 0; i < 20; ++i) {
-                Sleep(100);
-                CloseHandle(mutex);
-                mutex = CreateMutexW(nullptr, TRUE, kSingleInstanceMutex);
-                if (mutex && GetLastError() != ERROR_ALREADY_EXISTS) {
-                    break;
-                }
-            }
-        }
-        if (GetLastError() == ERROR_ALREADY_EXISTS) {
-            HWND existing = FindWindowW(kHostWindowClass, nullptr);
-            if (existing) {
-                AllowSetForegroundWindow(ASFW_ANY);
-                PostMessageW(existing, WM_TK_SHOW_SETTINGS, 0, 0);
-            }
-            if (mutex) CloseHandle(mutex);
-            return 0;
-        }
     }
 
     INITCOMMONCONTROLSEX icc = {};
@@ -643,8 +682,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     }
     g_ctx.hostHwnd = hostHwnd;
 
-    // Allow non-elevated instances and Explorer TaskbarCreated broadcasts through UIPI when elevated.
+    // Allow non-elevated instances, installer shutdown, and Explorer TaskbarCreated broadcasts through UIPI when elevated.
     ChangeWindowMessageFilterEx(hostHwnd, WM_TK_SHOW_SETTINGS, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hostHwnd, WM_CLOSE, MSGFLT_ALLOW, nullptr);
     if (g_msgTaskbarCreated != 0) {
         ChangeWindowMessageFilterEx(hostHwnd, g_msgTaskbarCreated, MSGFLT_ALLOW, nullptr);
     }

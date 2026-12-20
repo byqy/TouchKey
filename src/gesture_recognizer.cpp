@@ -19,18 +19,10 @@ constexpr float kGoldenRatio = 0.6180339887498948482f; // (sqrt(5) - 1) / 2
 constexpr float kHalfDiagonalUnit = 0.7071067811865475244f; // 0.5 * sqrt(2)
 
 constexpr uint64_t kMinDurationMs = 40;
-constexpr uint64_t kMinEdgeDurationMs = 25;
+constexpr uint64_t kMinSingleChannelDurationMs = 25;
 constexpr float kMinStrokePathLen = 0.06f;
-constexpr float kMinEdgeNetDist = 0.055f;
-constexpr float kMinEdgeStraightness = 0.72f;
 constexpr uint64_t kMultiFingerTimeoutMs = 600;
-constexpr uint64_t kSingleEdgeTimeoutMs = 1800;
-constexpr uint64_t kEdgeHoldThresholdMs = 220;
-
-constexpr float kEdgeLeftMaxX = 0.035f;
-constexpr float kEdgeRightMinX = 0.965f;
-constexpr float kEdgeTopMaxY = 0.035f;
-constexpr float kEdgeBottomMinY = 0.945f;
+constexpr uint64_t kChannelSingleTimeoutMs = 1800;
 
 constexpr float kMinDirectionNetDist = 0.08f;
 constexpr float kMinDirectionStraightness = 0.78f;
@@ -372,11 +364,54 @@ std::vector<Point2D> GetBuiltinShapeRaw(BuiltinShapeType shape, bool reversed) {
         };
         break;
     }
+    case BuiltinShapeType::ChevronRight: {
+        pts = {
+            {0.0f, 0.0f}, {0.88f, 0.42f}, {0.0f, 0.84f}
+        };
+        break;
     }
-    if (reversed && shape != BuiltinShapeType::ShapeO) {
+    case BuiltinShapeType::ChevronLeft: {
+        pts = {
+            {0.88f, 0.0f}, {0.0f, 0.42f}, {0.88f, 0.84f}
+        };
+        break;
+    }
+    case BuiltinShapeType::Caret: {
+        pts = {
+            {0.0f, 0.90f}, {0.50f, 0.0f}, {1.0f, 0.90f}
+        };
+        break;
+    }
+    case BuiltinShapeType::ShapeM: {
+        pts = {
+            {0.0f, 1.0f}, {0.0f, 0.0f}, {0.50f, 0.58f}, {1.0f, 0.0f}, {1.0f, 1.0f}
+        };
+        break;
+    }
+    }
+    if (reversed && IsBuiltinShapeReversible(shape)) {
         std::reverse(pts.begin(), pts.end());
     }
     return pts;
+}
+
+bool IsBuiltinShapeReversible(BuiltinShapeType shape) {
+    switch (shape) {
+    case BuiltinShapeType::ShapeS:
+    case BuiltinShapeType::ShapeZ:
+    case BuiltinShapeType::ShapeL:
+    case BuiltinShapeType::ShapeV:
+    case BuiltinShapeType::ShapeC:
+    case BuiltinShapeType::ShapeW:
+    case BuiltinShapeType::ShapeM:
+        return true;
+    case BuiltinShapeType::ShapeO:
+    case BuiltinShapeType::ChevronRight:
+    case BuiltinShapeType::ChevronLeft:
+    case BuiltinShapeType::Caret:
+        return false;
+    }
+    return false;
 }
 
 const std::vector<Point2D>& GetBuiltinShapeNormalized(BuiltinShapeType shape) {
@@ -388,6 +423,10 @@ const std::vector<Point2D>& GetBuiltinShapeNormalized(BuiltinShapeType shape) {
         NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ShapeV)),
         NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ShapeC)),
         NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ShapeW)),
+        NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ChevronRight)),
+        NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ChevronLeft)),
+        NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::Caret)),
+        NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ShapeM)),
     };
     const size_t idx = std::min<size_t>(static_cast<size_t>(shape), kTemplates.size() - 1);
     return kTemplates[idx];
@@ -484,14 +523,42 @@ const std::vector<std::vector<Point2D>>& GetBuiltinShapeVariants(BuiltinShapeTyp
             })
         };
 
+        // ChevronRight (>): 1 crisp acute variant (keeps < / > cleanly separated from L and C)
+        all[static_cast<size_t>(BuiltinShapeType::ChevronRight)] = {
+            NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ChevronRight))
+        };
+
+        // ChevronLeft (<): 1 crisp acute variant (keeps < / > cleanly separated from L and C)
+        all[static_cast<size_t>(BuiltinShapeType::ChevronLeft)] = {
+            NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ChevronLeft))
+        };
+
+        // Caret (∧): 2 variants (standard + narrower)
+        all[static_cast<size_t>(BuiltinShapeType::Caret)] = {
+            NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::Caret)),
+            NormalizeTemplate({{0.0f, 1.0f}, {0.38f, 0.0f}, {0.76f, 1.0f}})
+        };
+
+        // ShapeM: 3 variants (standard + slanted + rounded)
+        all[static_cast<size_t>(BuiltinShapeType::ShapeM)] = {
+            NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ShapeM)),
+            NormalizeTemplate({
+                {0.0f, 1.0f}, {0.15f, 0.0f}, {0.50f, 0.55f}, {0.85f, 0.0f}, {1.0f, 1.0f}
+            }),
+            NormalizeTemplate({
+                {0.0f, 1.0f}, {0.05f, 0.12f}, {0.18f, 0.0f}, {0.36f, 0.32f},
+                {0.50f, 0.56f}, {0.64f, 0.32f}, {0.82f, 0.0f}, {0.95f, 0.12f}, {1.0f, 1.0f}
+            })
+        };
+
         return all;
     };
 
     auto buildReversed = [](const std::array<std::vector<std::vector<Point2D>>, kBuiltinShapeCount>& fwd) {
         std::array<std::vector<std::vector<Point2D>>, kBuiltinShapeCount> rev = fwd;
         for (int i = 0; i < kBuiltinShapeCount; ++i) {
-            if (static_cast<BuiltinShapeType>(i) == BuiltinShapeType::ShapeO) {
-                continue; // ShapeO already contains both CW and CCW variants
+            if (!IsBuiltinShapeReversible(static_cast<BuiltinShapeType>(i))) {
+                continue;
             }
             for (auto& variant : rev[static_cast<size_t>(i)]) {
                 std::reverse(variant.begin(), variant.end());
@@ -503,7 +570,7 @@ const std::vector<std::vector<Point2D>>& GetBuiltinShapeVariants(BuiltinShapeTyp
     static const auto kVariants = buildVariants();
     static const auto kRevVariants = buildReversed(kVariants);
     const size_t idx = std::min<size_t>(static_cast<size_t>(shape), kVariants.size() - 1);
-    if (reversed && shape != BuiltinShapeType::ShapeO) {
+    if (reversed && IsBuiltinShapeReversible(shape)) {
         return kRevVariants[idx];
     }
     return kVariants[idx];
@@ -632,7 +699,7 @@ std::wstring DirectionDisplayName(DirectionType dir) {
 }
 
 std::wstring BuiltinShapeDisplayName(BuiltinShapeType shape, bool reversed) {
-    const bool useRev = reversed && (shape != BuiltinShapeType::ShapeO);
+    const bool useRev = reversed && IsBuiltinShapeReversible(shape);
     const wchar_t* prefix = useRev ? L"反画 " : L"画 ";
     switch (shape) {
     case BuiltinShapeType::ShapeS: return std::wstring(prefix) + L"S";
@@ -642,27 +709,15 @@ std::wstring BuiltinShapeDisplayName(BuiltinShapeType shape, bool reversed) {
     case BuiltinShapeType::ShapeV: return std::wstring(prefix) + L"V";
     case BuiltinShapeType::ShapeC: return std::wstring(prefix) + L"C";
     case BuiltinShapeType::ShapeW: return std::wstring(prefix) + L"W";
+    case BuiltinShapeType::ChevronRight: return L"画 右尖角(>)";
+    case BuiltinShapeType::ChevronLeft: return L"画 左尖角(<)";
+    case BuiltinShapeType::Caret: return L"画 倒V(∧)";
+    case BuiltinShapeType::ShapeM: return std::wstring(prefix) + L"M";
     }
     return L"未知图形";
 }
 
-std::wstring EdgeGestureDisplayName(EdgeGestureType edge) {
-    switch (edge) {
-    case EdgeGestureType::LeftSwipeRight: return L"左边缘向右滑（返回）";
-    case EdgeGestureType::RightSwipeLeft: return L"右边缘向左滑（返回）";
-    case EdgeGestureType::BottomSwipeUp: return L"底边缘快速上滑（桌面）";
-    case EdgeGestureType::BottomSwipeUpHold: return L"底边缘上滑停顿（多任务）";
-    case EdgeGestureType::BottomSwipeLeft: return L"底边缘向左滑（切换应用）";
-    case EdgeGestureType::BottomSwipeRight: return L"底边缘向右滑（切换应用）";
-    case EdgeGestureType::TopSwipeDown: return L"顶边缘向下滑";
-    }
-    return L"未知边缘手势";
-}
-
 std::wstring RuleGestureDisplayText(const GestureRule& rule) {
-    if (rule.kind == GestureKind::EdgeNavigation) {
-        return L"单指 " + EdgeGestureDisplayName(rule.edgeGesture);
-    }
     std::wostringstream oss;
     const std::wstring badge = TriggerChannelShortBadge(rule.triggerChannel);
     if (!badge.empty()) {
@@ -679,77 +734,13 @@ std::wstring RuleGestureDisplayText(const GestureRule& rule) {
     case GestureKind::CustomShape:
         oss << L"自定义图形";
         break;
-    case GestureKind::EdgeNavigation:
-        break;
     }
     return oss.str();
-}
-
-bool ClassifyEdgeGesture(const CompletedStroke& stroke,
-                         EdgeGestureType& outEdge,
-                         float& outStraightness) {
-    outStraightness = 0.0f;
-    if (stroke.fingerCount != 1 || stroke.points.size() < 2) {
-        return false;
-    }
-
-    const float aspect = (stroke.screenAspect > 0.1f) ? stroke.screenAspect : 1.0f;
-    const float sx = stroke.points.front().x / aspect;
-    const float sy = stroke.points.front().y;
-
-    const float totalLen = ComputePathLength(stroke.points);
-    if (totalLen < kMinEdgeNetDist) {
-        return false;
-    }
-
-    const float dx = stroke.points.back().x - stroke.points.front().x;
-    const float dy = stroke.points.back().y - stroke.points.front().y;
-    const float netDist = std::sqrt(dx * dx + dy * dy);
-    outStraightness = netDist / totalLen;
-
-    if (netDist < kMinEdgeNetDist || outStraightness < kMinEdgeStraightness) {
-        return false;
-    }
-
-    const float adx = std::fabs(dx);
-    const float ady = std::fabs(dy);
-
-    // Bottom edge checked before left/right so bottom-corner upward swipes behave naturally.
-    if (sy >= kEdgeBottomMinY) {
-        if (dy < 0.0f && ady >= 1.5f * adx) {
-            outEdge = (stroke.endHoldMs >= kEdgeHoldThresholdMs)
-                ? EdgeGestureType::BottomSwipeUpHold
-                : EdgeGestureType::BottomSwipeUp;
-            return true;
-        }
-        if (adx >= 1.8f * ady) {
-            outEdge = (dx < 0.0f) ? EdgeGestureType::BottomSwipeLeft : EdgeGestureType::BottomSwipeRight;
-            return true;
-        }
-    }
-
-    if (sx <= kEdgeLeftMaxX && dx > 0.0f && adx >= 1.5f * ady) {
-        outEdge = EdgeGestureType::LeftSwipeRight;
-        return true;
-    }
-
-    if (sx >= kEdgeRightMinX && dx < 0.0f && adx >= 1.5f * ady) {
-        outEdge = EdgeGestureType::RightSwipeLeft;
-        return true;
-    }
-
-    if (sy <= kEdgeTopMaxY && dy > 0.0f && ady >= 1.5f * adx) {
-        outEdge = EdgeGestureType::TopSwipeDown;
-        return true;
-    }
-
-    return false;
 }
 
 void MultiTouchStrokeTracker::Reset() {
     active_ = false;
     frozen_ = false;
-    singleFingerEdgeEligible_ = false;
     peakFingerCount_ = 0;
     screenAspect_ = 1.0f;
     startTimeMs_ = 0;
@@ -785,13 +776,13 @@ bool MultiTouchStrokeTracker::EmitIfValid(uint64_t liftTimestampMs, CompletedStr
                              stroke_.size() >= 2 &&
                              duration >= kMinDurationMs &&
                              pathLen >= kMinStrokePathLen);
-    const bool validEdge = (peakFingerCount_ == 1 &&
-                            singleFingerEdgeEligible_ &&
-                            stroke_.size() >= 2 &&
-                            duration >= kMinEdgeDurationMs &&
-                            pathLen >= (allowSingleFingerAnywhere_ ? kMinStrokePathLen : kMinEdgeNetDist));
+    const bool validSingle = (peakFingerCount_ == 1 &&
+                              allowSingleFingerAnywhere_ &&
+                              stroke_.size() >= 2 &&
+                              duration >= kMinSingleChannelDurationMs &&
+                              pathLen >= kMinStrokePathLen);
 
-    if (validMulti || validEdge) {
+    if (validMulti || validSingle) {
         outCompleted.fingerCount = peakFingerCount_;
         outCompleted.durationMs = duration;
         outCompleted.endHoldMs = endHoldMs;
@@ -800,7 +791,7 @@ bool MultiTouchStrokeTracker::EmitIfValid(uint64_t liftTimestampMs, CompletedStr
     }
 
     Reset();
-    return validMulti || validEdge;
+    return validMulti || validSingle;
 }
 
 bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke& outCompleted) {
@@ -827,18 +818,8 @@ bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke
         stroke_.clear();
         strokeTimestamps_.clear();
 
-        if (count == 1) {
-            const float sx = centroid.x / screenAspect_;
-            const float sy = centroid.y;
-            singleFingerEdgeEligible_ = allowSingleFingerAnywhere_ ||
-                                        (sx <= kEdgeLeftMaxX || sx >= kEdgeRightMinX ||
-                                         sy >= kEdgeBottomMinY || sy <= kEdgeTopMaxY);
-            if (singleFingerEdgeEligible_) {
-                stroke_.push_back(centroid);
-                strokeTimestamps_.push_back(frame.timestampMs);
-            }
-        } else {
-            singleFingerEdgeEligible_ = false;
+        // Keep active_=true even for direct-touch 1-finger contacts so an async 2nd finger can promote cleanly.
+        if (count >= 2 || allowSingleFingerAnywhere_) {
             stroke_.push_back(centroid);
             strokeTimestamps_.push_back(frame.timestampMs);
         }
@@ -852,7 +833,6 @@ bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke
         // so 1-finger lead-in never pollutes a 2/3/4-finger stroke.
         peakFingerCount_ = count;
         frozen_ = false;
-        singleFingerEdgeEligible_ = false;
         if (frame.aspectRatio > 0.1f) {
             screenAspect_ = frame.aspectRatio;
         }
@@ -883,7 +863,7 @@ bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke
 
     if (!frozen_) {
         if (peakFingerCount_ == 1) {
-            if (!singleFingerEdgeEligible_) {
+            if (!allowSingleFingerAnywhere_) {
                 return false;
             }
             if (stroke_.empty() || Distance(stroke_.back(), centroid) >= 0.004f) {
@@ -917,8 +897,8 @@ bool MultiTouchStrokeTracker::OnTimeout(uint64_t nowMs, CompletedStroke& outComp
     if (!active_) {
         return false;
     }
-    const uint64_t timeoutMs = (peakFingerCount_ == 1 && singleFingerEdgeEligible_)
-        ? kSingleEdgeTimeoutMs
+    const uint64_t timeoutMs = (peakFingerCount_ == 1 && allowSingleFingerAnywhere_)
+        ? kChannelSingleTimeoutMs
         : kMultiFingerTimeoutMs;
     if (nowMs >= lastFrameMs_ && (nowMs - lastFrameMs_) > timeoutMs) {
         return EmitIfValid(nowMs, outCompleted);
@@ -936,55 +916,6 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
     RecognitionResult result;
     result.fingerCount = fingerCount;
     result.stroke = points;
-
-    // Single-finger mobile edge navigation path (only when no color trigger channel is held).
-    if (fingerCount == 1 && stroke.triggerChannel == TriggerChannel::None) {
-        EdgeGestureType detectedEdge = EdgeGestureType::LeftSwipeRight;
-        float straightness = 0.0f;
-        if (!ClassifyEdgeGesture(stroke, detectedEdge, straightness)) {
-            result.detectedLabel = L"单指 边缘操作未达到触发条件";
-            return result;
-        }
-
-        const std::wstring fgLower = ToLowerAscii(foregroundExeLower);
-        auto matchEdgeRules = [&](bool appSpecificTier) -> int {
-            for (size_t i = 0; i < rules.size(); ++i) {
-                const auto& rule = rules[i];
-                if (!rule.enabled || rule.kind != GestureKind::EdgeNavigation) {
-                    continue;
-                }
-                if (rule.edgeGesture != detectedEdge) {
-                    continue;
-                }
-                const bool isAppRule = !rule.targetProcess.empty();
-                if (isAppRule != appSpecificTier) {
-                    continue;
-                }
-                if (isAppRule && ToLowerAscii(rule.targetProcess) != fgLower) {
-                    continue;
-                }
-                return static_cast<int>(i);
-            }
-            return -1;
-        };
-
-        int matchedIdx = matchEdgeRules(true);
-        if (matchedIdx < 0) {
-            matchedIdx = matchEdgeRules(false);
-        }
-
-        result.score = straightness;
-        if (matchedIdx >= 0) {
-            result.matched = true;
-            result.ruleIndex = matchedIdx;
-            result.detectedLabel = L"单指 " + EdgeGestureDisplayName(detectedEdge) +
-                                   L" (" + FormatScore(straightness) + L")";
-        } else {
-            result.detectedLabel = L"单指 " + EdgeGestureDisplayName(detectedEdge) +
-                                   L" - 未匹配规则";
-        }
-        return result;
-    }
 
     const int minFingers = (stroke.triggerChannel == TriggerChannel::None) ? 2 : 1;
     const std::wstring chBadge = TriggerChannelShortBadge(stroke.triggerChannel);
@@ -1019,8 +950,7 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
         for (size_t i = 0; i < rules.size(); ++i) {
             const auto& rule = rules[i];
             if (!rule.enabled || rule.fingerCount != fingerCount ||
-                rule.triggerChannel != stroke.triggerChannel ||
-                rule.kind == GestureKind::EdgeNavigation) {
+                rule.triggerChannel != stroke.triggerChannel) {
                 continue;
             }
             const bool isAppRule = !rule.targetProcess.empty();

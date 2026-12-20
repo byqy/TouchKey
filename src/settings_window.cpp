@@ -61,10 +61,8 @@ enum {
     IDE_KIND_DIR = 2006,
     IDE_KIND_BUILTIN = 2007,
     IDE_KIND_CUSTOM = 2008,
-    IDE_KIND_EDGE = 2009,
     IDE_CMB_DIR = 2010,
     IDE_CMB_BUILTIN = 2011,
-    IDE_CMB_EDGE = 2012,
     IDE_BTN_CLEAR_REC = 2013,
     IDE_REC_CANVAS = 2014,
     IDE_REC_INFO = 2015,
@@ -100,7 +98,6 @@ enum {
     IDPR_BTN_SEL_GREEN = 5003,
     IDPR_BTN_SEL_YELLOW = 5004,
     IDPR_BTN_SEL_RED = 5005,
-    IDPR_BTN_SEL_DIRECT = 5006,
     IDPR_BTN_CLEAR = 5007,
     IDPR_BTN_ADD_SELECTED = 5008,
     IDPR_BTN_CANCEL = 5009,
@@ -163,11 +160,10 @@ struct EditorState {
     HWND edtName = nullptr;
     HWND rdoChNone = nullptr, rdoChGreen = nullptr, rdoChYellow = nullptr, rdoChRed = nullptr;
     HWND rdoF1 = nullptr, rdoF2 = nullptr, rdoF3 = nullptr, rdoF4 = nullptr;
-    HWND rdoKindDir = nullptr, rdoKindBuiltin = nullptr, rdoKindCustom = nullptr, rdoKindEdge = nullptr;
+    HWND rdoKindDir = nullptr, rdoKindBuiltin = nullptr, rdoKindCustom = nullptr;
     HWND cmbDir = nullptr;
     HWND cmbBuiltin = nullptr;
     HWND chkReverse = nullptr;
-    HWND cmbEdge = nullptr;
     HWND btnClearRec = nullptr;
     HWND recCanvas = nullptr;
     HWND lblRecInfo = nullptr;
@@ -286,82 +282,6 @@ void DrawDirectionArrow(Gdiplus::Graphics& g, DirectionType dir, const Gdiplus::
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapArrowAnchor);
     g.DrawLine(&pen, p1, p2);
-}
-
-void DrawEdgeGesturePreview(Gdiplus::Graphics& g, EdgeGestureType edge, const Gdiplus::RectF& box, float scale) {
-    // Draw mini screen outline
-    const float padX = box.Width * 0.14f;
-    const float padY = box.Height * 0.14f;
-    const float sx = box.X + padX;
-    const float sy = box.Y + padY;
-    const float sw = std::max(40.0f, box.Width - padX * 2.0f);
-    const float sh = std::max(30.0f, box.Height - padY * 2.0f);
-
-    Gdiplus::SolidBrush screenBg(Gdiplus::Color(255, 255, 255, 255));
-    g.FillRectangle(&screenBg, sx, sy, sw, sh);
-    Gdiplus::Pen framePen(Gdiplus::Color(255, 100, 116, 139), 2.0f * scale);
-    g.DrawRectangle(&framePen, sx, sy, sw, sh);
-
-    Gdiplus::Pen edgePen(Gdiplus::Color(255, 16, 185, 129), 5.0f * scale);
-    edgePen.SetStartCap(Gdiplus::LineCapRound);
-    edgePen.SetEndCap(Gdiplus::LineCapRound);
-
-    Gdiplus::Pen arrowPen(Gdiplus::Color(255, 37, 99, 235), 4.0f * scale);
-    arrowPen.SetStartCap(Gdiplus::LineCapRound);
-    arrowPen.SetEndCap(Gdiplus::LineCapArrowAnchor);
-
-    const float cx = sx + sw * 0.5f;
-    const float cy = sy + sh * 0.5f;
-    bool drawHoldRing = false;
-    Gdiplus::PointF p1, p2;
-
-    switch (edge) {
-    case EdgeGestureType::LeftSwipeRight:
-        g.DrawLine(&edgePen, sx + 2.0f * scale, sy + 6.0f * scale, sx + 2.0f * scale, sy + sh - 6.0f * scale);
-        p1 = {sx + 5.0f * scale, cy};
-        p2 = {sx + sw * 0.45f, cy};
-        break;
-    case EdgeGestureType::RightSwipeLeft:
-        g.DrawLine(&edgePen, sx + sw - 2.0f * scale, sy + 6.0f * scale, sx + sw - 2.0f * scale, sy + sh - 6.0f * scale);
-        p1 = {sx + sw - 5.0f * scale, cy};
-        p2 = {sx + sw * 0.55f, cy};
-        break;
-    case EdgeGestureType::BottomSwipeUp:
-        g.DrawLine(&edgePen, sx + 10.0f * scale, sy + sh - 2.0f * scale, sx + sw - 10.0f * scale, sy + sh - 2.0f * scale);
-        p1 = {cx, sy + sh - 5.0f * scale};
-        p2 = {cx, sy + sh * 0.35f};
-        break;
-    case EdgeGestureType::BottomSwipeUpHold:
-        g.DrawLine(&edgePen, sx + 10.0f * scale, sy + sh - 2.0f * scale, sx + sw - 10.0f * scale, sy + sh - 2.0f * scale);
-        p1 = {cx, sy + sh - 5.0f * scale};
-        p2 = {cx, sy + sh * 0.40f};
-        drawHoldRing = true;
-        break;
-    case EdgeGestureType::BottomSwipeLeft:
-        g.DrawLine(&edgePen, sx + 10.0f * scale, sy + sh - 2.0f * scale, sx + sw - 10.0f * scale, sy + sh - 2.0f * scale);
-        p1 = {sx + sw * 0.72f, sy + sh - 10.0f * scale};
-        p2 = {sx + sw * 0.28f, sy + sh - 10.0f * scale};
-        break;
-    case EdgeGestureType::BottomSwipeRight:
-        g.DrawLine(&edgePen, sx + 10.0f * scale, sy + sh - 2.0f * scale, sx + sw - 10.0f * scale, sy + sh - 2.0f * scale);
-        p1 = {sx + sw * 0.28f, sy + sh - 10.0f * scale};
-        p2 = {sx + sw * 0.72f, sy + sh - 10.0f * scale};
-        break;
-    case EdgeGestureType::TopSwipeDown:
-        g.DrawLine(&edgePen, sx + 10.0f * scale, sy + 2.0f * scale, sx + sw - 10.0f * scale, sy + 2.0f * scale);
-        p1 = {cx, sy + 5.0f * scale};
-        p2 = {cx, sy + sh * 0.65f};
-        break;
-    }
-
-    g.DrawLine(&arrowPen, p1, p2);
-    if (drawHoldRing) {
-        const float r = 10.0f * scale;
-        Gdiplus::SolidBrush fill(Gdiplus::Color(70, 239, 68, 68));
-        Gdiplus::Pen ring(Gdiplus::Color(255, 239, 68, 68), 2.0f * scale);
-        g.FillEllipse(&fill, p2.X - r, p2.Y - r, r * 2.0f, r * 2.0f);
-        g.DrawEllipse(&ring, p2.X - r, p2.Y - r, r * 2.0f, r * 2.0f);
-    }
 }
 
 // ---------- Diagnostic Canvas Window Proc ----------
@@ -495,7 +415,7 @@ LRESULT CALLBACK DiagCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     cf.SetAlignment(Gdiplus::StringAlignmentCenter);
                     cf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
                     Gdiplus::SolidBrush hintBrush(Gdiplus::Color(255, 148, 163, 184));
-                    std::wstring hint = L"支持单指边缘导航与 2/3/4 指手势\n在此实时显示触点、轨迹与匹配分数";
+                    std::wstring hint = L"支持悬浮三色单指与 2/3/4 指手势\n在此实时显示触点、轨迹与匹配分数";
                     g.DrawString(hint.c_str(), -1, &textFont, padBox, &cf, &hintBrush);
                 }
             }
@@ -521,8 +441,6 @@ void UpdateEditorRecInfo(EditorState* es) {
         SetWindowTextW(es->lblRecInfo, isRev
             ? L"当前预览：内置图形反向模板（绿点起手，红点收尾）"
             : L"当前预览：内置图形模板（绿点起手，红点收尾）");
-    } else if (SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        SetWindowTextW(es->lblRecInfo, L"当前预览：手机风格单指边缘导航（绿线为起手边缘，红圈表示停顿）");
     } else {
         if (es->recordedPreview.size() >= 8) {
             SetWindowTextW(es->lblRecInfo,
@@ -539,35 +457,31 @@ void UpdateEditorVisibilityAndPreview(EditorState* es) {
     if (!es) return;
     const bool hasChannel = (SendMessageW(es->rdoChNone, BM_GETCHECK, 0, 0) != BST_CHECKED);
     if (es->rdoF1) {
-        SetWindowTextW(es->rdoF1, hasChannel ? L"1 指" : L"1指边缘");
-    }
-    if (es->rdoKindEdge) {
-        EnableWindow(es->rdoKindEdge, !hasChannel);
-    }
-    if (hasChannel && SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        SendMessageW(es->rdoKindEdge, BM_SETCHECK, BST_UNCHECKED, 0);
-        SendMessageW(es->rdoKindBuiltin, BM_SETCHECK, BST_CHECKED, 0);
+        SetWindowTextW(es->rdoF1, L"1 指");
+        EnableWindow(es->rdoF1, hasChannel ? TRUE : FALSE);
+        if (!hasChannel && SendMessageW(es->rdoF1, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+            SendMessageW(es->rdoF1, BM_SETCHECK, BST_UNCHECKED, 0);
+            SendMessageW(es->rdoF2, BM_SETCHECK, BST_CHECKED, 0);
+        }
     }
 
     const bool isDir = SendMessageW(es->rdoKindDir, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool isBuiltin = SendMessageW(es->rdoKindBuiltin, BM_GETCHECK, 0, 0) == BST_CHECKED;
     const bool isCustom = SendMessageW(es->rdoKindCustom, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    const bool isEdge = SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED;
 
     ShowWindow(es->cmbDir, isDir ? SW_SHOW : SW_HIDE);
     ShowWindow(es->cmbBuiltin, isBuiltin ? SW_SHOW : SW_HIDE);
     ShowWindow(es->chkReverse, isBuiltin ? SW_SHOW : SW_HIDE);
     if (isBuiltin && es->chkReverse) {
         const int sIdx = std::clamp<int>(static_cast<int>(SendMessageW(es->cmbBuiltin, CB_GETCURSEL, 0, 0)), 0, kBuiltinShapeCount - 1);
-        const bool isShapeO = (static_cast<BuiltinShapeType>(sIdx) == BuiltinShapeType::ShapeO);
-        if (isShapeO) {
+        const bool reversible = IsBuiltinShapeReversible(static_cast<BuiltinShapeType>(sIdx));
+        if (!reversible) {
             SendMessageW(es->chkReverse, BM_SETCHECK, BST_UNCHECKED, 0);
             EnableWindow(es->chkReverse, FALSE);
         } else {
             EnableWindow(es->chkReverse, TRUE);
         }
     }
-    ShowWindow(es->cmbEdge, isEdge ? SW_SHOW : SW_HIDE);
     ShowWindow(es->btnClearRec, isCustom ? SW_SHOW : SW_HIDE);
 
     const bool isAppScope = SendMessageW(es->rdoScopeApp, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -707,9 +621,6 @@ LRESULT CALLBACK RecordCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                     const bool isRev = (es->chkReverse && SendMessageW(es->chkReverse, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     const auto pts = GetBuiltinShapeRaw(static_cast<BuiltinShapeType>(sIdx), isRev);
                     DrawFittedPolyline(g, pts, box, Gdiplus::Color(255, 37, 99, 235), 4.0f * sc, true);
-                } else if (SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                    const int eIdx = std::clamp<int>(static_cast<int>(SendMessageW(es->cmbEdge, CB_GETCURSEL, 0, 0)), 0, 6);
-                    DrawEdgeGesturePreview(g, static_cast<EdgeGestureType>(eIdx), box, sc);
                 } else {
                     if (es->mouseDrawing && es->activeMouseStroke.size() >= 2) {
                         DrawFittedPolyline(g, es->activeMouseStroke, box, Gdiplus::Color(255, 59, 130, 246), 3.5f * sc, true);
@@ -763,13 +674,7 @@ bool ValidateAndSaveEditor(EditorState* es) {
     else if (SendMessageW(es->rdoF3, BM_GETCHECK, 0, 0) == BST_CHECKED) r.fingerCount = 3;
     else r.fingerCount = 4;
 
-    if (!hasChannel && SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        r.kind = GestureKind::EdgeNavigation;
-        r.fingerCount = 1;
-        r.edgeGesture = static_cast<EdgeGestureType>(
-            std::clamp<int>(static_cast<int>(SendMessageW(es->cmbEdge, CB_GETCURSEL, 0, 0)), 0, 6));
-        r.customPoints.clear();
-    } else if (SendMessageW(es->rdoKindDir, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+    if (SendMessageW(es->rdoKindDir, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         r.kind = GestureKind::Direction;
         if (!hasChannel && r.fingerCount < 2) r.fingerCount = 2;
         r.direction = static_cast<DirectionType>(
@@ -780,7 +685,7 @@ bool ValidateAndSaveEditor(EditorState* es) {
         if (!hasChannel && r.fingerCount < 2) r.fingerCount = 2;
         r.builtinShape = static_cast<BuiltinShapeType>(
             std::clamp<int>(static_cast<int>(SendMessageW(es->cmbBuiltin, CB_GETCURSEL, 0, 0)), 0, kBuiltinShapeCount - 1));
-        if (r.builtinShape != BuiltinShapeType::ShapeO) {
+        if (IsBuiltinShapeReversible(r.builtinShape)) {
             r.reverseShape = (es->chkReverse && SendMessageW(es->chkReverse, BM_GETCHECK, 0, 0) == BST_CHECKED);
         }
         r.customPoints.clear();
@@ -848,54 +753,9 @@ LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (!es) break;
         const WORD id = LOWORD(wParam);
         const WORD code = HIWORD(wParam);
-        if (id == IDE_CH_NONE || id == IDE_CH_GREEN || id == IDE_CH_YELLOW || id == IDE_CH_RED) {
-            if (id != IDE_CH_NONE && SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                SendMessageW(es->rdoKindEdge, BM_SETCHECK, BST_UNCHECKED, 0);
-                SendMessageW(es->rdoKindBuiltin, BM_SETCHECK, BST_CHECKED, 0);
-            }
-            UpdateEditorVisibilityAndPreview(es);
-            return 0;
-        }
-        if (id == IDE_FINGER_1) {
-            const bool hasChannel = (SendMessageW(es->rdoChNone, BM_GETCHECK, 0, 0) != BST_CHECKED);
-            if (!hasChannel) {
-                SendMessageW(es->rdoKindDir, BM_SETCHECK, BST_UNCHECKED, 0);
-                SendMessageW(es->rdoKindBuiltin, BM_SETCHECK, BST_UNCHECKED, 0);
-                SendMessageW(es->rdoKindCustom, BM_SETCHECK, BST_UNCHECKED, 0);
-                SendMessageW(es->rdoKindEdge, BM_SETCHECK, BST_CHECKED, 0);
-            } else if (SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                SendMessageW(es->rdoKindEdge, BM_SETCHECK, BST_UNCHECKED, 0);
-                SendMessageW(es->rdoKindBuiltin, BM_SETCHECK, BST_CHECKED, 0);
-            }
-            UpdateEditorVisibilityAndPreview(es);
-            return 0;
-        }
-        if (id == IDE_FINGER_2 || id == IDE_FINGER_3 || id == IDE_FINGER_4) {
-            if (SendMessageW(es->rdoKindEdge, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                SendMessageW(es->rdoKindEdge, BM_SETCHECK, BST_UNCHECKED, 0);
-                SendMessageW(es->rdoKindDir, BM_SETCHECK, BST_CHECKED, 0);
-            }
-            UpdateEditorVisibilityAndPreview(es);
-            return 0;
-        }
-        if (id == IDE_KIND_EDGE) {
-            if (SendMessageW(es->rdoChNone, BM_GETCHECK, 0, 0) != BST_CHECKED) {
-                UpdateEditorVisibilityAndPreview(es);
-                return 0;
-            }
-            SendMessageW(es->rdoF2, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(es->rdoF3, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(es->rdoF4, BM_SETCHECK, BST_UNCHECKED, 0);
-            SendMessageW(es->rdoF1, BM_SETCHECK, BST_CHECKED, 0);
-            UpdateEditorVisibilityAndPreview(es);
-            return 0;
-        }
-        if (id == IDE_KIND_DIR || id == IDE_KIND_BUILTIN || id == IDE_KIND_CUSTOM) {
-            const bool hasChannel = (SendMessageW(es->rdoChNone, BM_GETCHECK, 0, 0) != BST_CHECKED);
-            if (!hasChannel && SendMessageW(es->rdoF1, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                SendMessageW(es->rdoF1, BM_SETCHECK, BST_UNCHECKED, 0);
-                SendMessageW(es->rdoF2, BM_SETCHECK, BST_CHECKED, 0);
-            }
+        if (id == IDE_CH_NONE || id == IDE_CH_GREEN || id == IDE_CH_YELLOW || id == IDE_CH_RED ||
+            id == IDE_FINGER_1 || id == IDE_FINGER_2 || id == IDE_FINGER_3 || id == IDE_FINGER_4 ||
+            id == IDE_KIND_DIR || id == IDE_KIND_BUILTIN || id == IDE_KIND_CUSTOM) {
             UpdateEditorVisibilityAndPreview(es);
             return 0;
         }
@@ -921,7 +781,7 @@ LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         if (id == IDE_SCOPE_GLOBAL || id == IDE_SCOPE_APP || id == IDE_CHK_REVERSE ||
             id == IDE_CHK_CTRL || id == IDE_CHK_ALT || id == IDE_CHK_SHIFT || id == IDE_CHK_WIN ||
-            ((id == IDE_CMB_DIR || id == IDE_CMB_BUILTIN || id == IDE_CMB_EDGE ||
+            ((id == IDE_CMB_DIR || id == IDE_CMB_BUILTIN ||
               id == IDE_CMB_ACTION || id == IDE_CMB_VK) &&
              code == CBN_SELCHANGE)) {
             UpdateEditorVisibilityAndPreview(es);
@@ -1088,20 +948,20 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
 
     // Row 3: Finger count
     mkLabel(L"手指数量:", mx, y, S(86), S(32), true);
-    es.rdoF1 = CreateWindowExW(0, L"BUTTON", L"1指边缘", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                               mx + S(92), y, S(86), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_1), ctx->hInstance, nullptr);
+    es.rdoF1 = CreateWindowExW(0, L"BUTTON", L"1 指", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+                               mx + S(92), y, S(70), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_1), ctx->hInstance, nullptr);
     es.rdoF2 = CreateWindowExW(0, L"BUTTON", L"2 指", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                               mx + S(184), y, S(70), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_2), ctx->hInstance, nullptr);
+                               mx + S(168), y, S(70), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_2), ctx->hInstance, nullptr);
     es.rdoF3 = CreateWindowExW(0, L"BUTTON", L"3 指", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                               mx + S(260), y, S(70), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_3), ctx->hInstance, nullptr);
+                               mx + S(244), y, S(70), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_3), ctx->hInstance, nullptr);
     es.rdoF4 = CreateWindowExW(0, L"BUTTON", L"4 指", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                               mx + S(336), y, S(70), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_4), ctx->hInstance, nullptr);
+                               mx + S(320), y, S(70), S(34), hwnd, reinterpret_cast<HMENU>(IDE_FINGER_4), ctx->hInstance, nullptr);
     ApplyFont(es.rdoF1, es.font);
     ApplyFont(es.rdoF2, es.font);
     ApplyFont(es.rdoF3, es.font);
     ApplyFont(es.rdoF4, es.font);
     HWND fSel = es.rdoF2;
-    if (es.draft.kind == GestureKind::EdgeNavigation || es.draft.fingerCount == 1) fSel = es.rdoF1;
+    if (es.draft.fingerCount == 1) fSel = es.rdoF1;
     else if (es.draft.fingerCount == 3) fSel = es.rdoF3;
     else if (es.draft.fingerCount == 4) fSel = es.rdoF4;
     SendMessageW(fSel, BM_SETCHECK, BST_CHECKED, 0);
@@ -1111,21 +971,17 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
     const int leftW = S(356);
     mkLabel(L"手势类型:", mx, y, S(86), S(32), true);
     es.rdoKindDir = CreateWindowExW(0, L"BUTTON", L"方向", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                                    mx + S(92), y, S(60), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_DIR), ctx->hInstance, nullptr);
+                                    mx + S(92), y, S(80), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_DIR), ctx->hInstance, nullptr);
     es.rdoKindBuiltin = CreateWindowExW(0, L"BUTTON", L"图形", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                                        mx + S(156), y, S(60), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_BUILTIN), ctx->hInstance, nullptr);
+                                        mx + S(178), y, S(80), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_BUILTIN), ctx->hInstance, nullptr);
     es.rdoKindCustom = CreateWindowExW(0, L"BUTTON", L"录制", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                                       mx + S(220), y, S(60), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_CUSTOM), ctx->hInstance, nullptr);
-    es.rdoKindEdge = CreateWindowExW(0, L"BUTTON", L"边缘", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                                     mx + S(284), y, S(60), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_EDGE), ctx->hInstance, nullptr);
+                                       mx + S(264), y, S(80), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_CUSTOM), ctx->hInstance, nullptr);
     ApplyFont(es.rdoKindDir, es.font);
     ApplyFont(es.rdoKindBuiltin, es.font);
     ApplyFont(es.rdoKindCustom, es.font);
-    ApplyFont(es.rdoKindEdge, es.font);
     HWND kSel = es.rdoKindDir;
     if (es.draft.kind == GestureKind::BuiltinShape) kSel = es.rdoKindBuiltin;
     else if (es.draft.kind == GestureKind::CustomShape) kSel = es.rdoKindCustom;
-    else if (es.draft.kind == GestureKind::EdgeNavigation) kSel = es.rdoKindEdge;
     SendMessageW(kSel, BM_SETCHECK, BST_CHECKED, 0);
 
     // Canvas on the right
@@ -1157,14 +1013,6 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
                                     mx + S(256), y + S(2), S(90), S(28), hwnd, reinterpret_cast<HMENU>(IDE_CHK_REVERSE), ctx->hInstance, nullptr);
     ApplyFont(es.chkReverse, es.font);
     SendMessageW(es.chkReverse, BM_SETCHECK, es.draft.reverseShape ? BST_CHECKED : BST_UNCHECKED, 0);
-
-    es.cmbEdge = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                 mx + S(92), y, S(252), S(260), hwnd, reinterpret_cast<HMENU>(IDE_CMB_EDGE), ctx->hInstance, nullptr);
-    ApplyFont(es.cmbEdge, es.font);
-    for (int i = 0; i < 7; ++i) {
-        SendMessageW(es.cmbEdge, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(EdgeGestureDisplayName(static_cast<EdgeGestureType>(i)).c_str()));
-    }
-    SendMessageW(es.cmbEdge, CB_SETCURSEL, static_cast<WPARAM>(es.draft.edgeGesture), 0);
 
     es.btnClearRec = CreateWindowExW(0, L"BUTTON", L"清空重录", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                      mx + S(92), y, S(120), S(36), hwnd, reinterpret_cast<HMENU>(IDE_BTN_CLEAR_REC), ctx->hInstance, nullptr);
@@ -2034,25 +1882,21 @@ LRESULT CALLBACK PresetsPickerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         const WORD id = LOWORD(wParam);
         if (id == IDPR_BTN_SEL_ALL_COLORS) {
             SetPresetChecksByCategory(ps,
-                                      L"绿键 · 常用编辑与方向",
-                                      L"黄键 · 标签与选区截图",
+                                      L"绿键 · 编辑导航与方向",
+                                      L"黄键 · 标签浏览与选区",
                                       L"红键 · 窗口与系统控制");
             return 0;
         }
         if (id == IDPR_BTN_SEL_GREEN) {
-            SetPresetChecksByCategory(ps, L"绿键 · 常用编辑与方向");
+            SetPresetChecksByCategory(ps, L"绿键 · 编辑导航与方向");
             return 0;
         }
         if (id == IDPR_BTN_SEL_YELLOW) {
-            SetPresetChecksByCategory(ps, L"黄键 · 标签与选区截图");
+            SetPresetChecksByCategory(ps, L"黄键 · 标签浏览与选区");
             return 0;
         }
         if (id == IDPR_BTN_SEL_RED) {
             SetPresetChecksByCategory(ps, L"红键 · 窗口与系统控制");
-            return 0;
-        }
-        if (id == IDPR_BTN_SEL_DIRECT) {
-            SetPresetChecksByCategory(ps, L"免按直触 · 手机边缘导航");
             return 0;
         }
         if (id == IDPR_BTN_CLEAR) {
@@ -2218,11 +2062,9 @@ bool OpenPresetsPickerDialog(AppContext* ctx, HWND parentHwnd) {
                                    mx + S(222), qy, S(88), S(34), hwnd, reinterpret_cast<HMENU>(IDPR_BTN_SEL_YELLOW), ctx->hInstance, nullptr);
     HWND bRed = CreateWindowExW(0, L"BUTTON", L"勾选红键", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                                 mx + S(316), qy, S(88), S(34), hwnd, reinterpret_cast<HMENU>(IDPR_BTN_SEL_RED), ctx->hInstance, nullptr);
-    HWND bDirect = CreateWindowExW(0, L"BUTTON", L"勾选免按直触", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                   mx + S(410), qy, S(114), S(34), hwnd, reinterpret_cast<HMENU>(IDPR_BTN_SEL_DIRECT), ctx->hInstance, nullptr);
     HWND bClear = CreateWindowExW(0, L"BUTTON", L"清空勾选", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                  mx + S(530), qy, S(86), S(34), hwnd, reinterpret_cast<HMENU>(IDPR_BTN_CLEAR), ctx->hInstance, nullptr);
-    for (HWND bh : {bAllColors, bGreen, bYellow, bRed, bDirect, bClear}) {
+                                  mx + S(416), qy, S(86), S(34), hwnd, reinterpret_cast<HMENU>(IDPR_BTN_CLEAR), ctx->hInstance, nullptr);
+    for (HWND bh : {bAllColors, bGreen, bYellow, bRed, bClear}) {
         ApplyFont(bh, ps.font);
     }
 

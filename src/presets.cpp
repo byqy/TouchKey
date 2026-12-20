@@ -21,18 +21,6 @@ std::wstring ToLowerAscii(const std::wstring& s) {
     return out;
 }
 
-GestureRule MakeEdgeRule(const wchar_t* name, EdgeGestureType edge, HotkeySpec hk) {
-    GestureRule r;
-    r.name = name;
-    r.enabled = true;
-    r.fingerCount = 1;
-    r.kind = GestureKind::EdgeNavigation;
-    r.edgeGesture = edge;
-    r.actionType = ActionType::Hotkey;
-    r.hotkey = hk;
-    return r;
-}
-
 GestureRule MakeChannelShapeRule(const wchar_t* name,
                                  TriggerChannel ch,
                                  BuiltinShapeType shape,
@@ -90,6 +78,14 @@ const std::vector<QuickHotkeyPreset>& GetQuickHotkeyPresets() {
         {L"切换应用 (Alt + Tab)", {false, true, false, false, VK_TAB}},
         {L"锁定屏幕 (Win + L)", {false, false, false, true, 'L'}},
         {L"返回 (浏览器后退)", {false, false, false, false, VK_BROWSER_BACK}},
+        {L"前进 (浏览器前进)", {false, false, false, false, VK_BROWSER_FORWARD}},
+        {L"退格 / 删除 (Backspace)", {false, false, false, false, VK_BACK}},
+        {L"回车 / 确认 (Enter)", {false, false, false, false, VK_RETURN}},
+        {L"取消 / 退出 (Esc)", {false, false, false, false, VK_ESCAPE}},
+        {L"新建标签页 (Ctrl + T)", {true, false, false, false, 'T'}},
+        {L"下一个标签页 (Ctrl + Tab)", {true, false, false, false, VK_TAB}},
+        {L"上一个标签页 (Ctrl + Shift + Tab)", {true, false, true, false, VK_TAB}},
+        {L"上一应用 (Alt + Shift + Tab)", {false, true, true, false, VK_TAB}},
         {L"播放/暂停", {false, false, false, false, VK_MEDIA_PLAY_PAUSE}},
         {L"方向键 上 (↑)", {false, false, false, false, VK_UP}},
         {L"方向键 下 (↓)", {false, false, false, false, VK_DOWN}},
@@ -105,41 +101,48 @@ const std::vector<QuickHotkeyPreset>& GetQuickHotkeyPresets() {
 
 const std::vector<PresetRuleTemplate>& GetCommonPresetCatalog() {
     static const std::vector<PresetRuleTemplate> kCatalog = {
-        // 绿键 · 常用编辑与方向 (10 rules, defaultChecked=true)
-        {L"绿键 · 常用编辑与方向", true, MakeChannelShapeRule(L"复制", TriggerChannel::Green, BuiltinShapeType::ShapeC, false, {true, false, false, false, 'C'})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelShapeRule(L"粘贴", TriggerChannel::Green, BuiltinShapeType::ShapeV, false, {true, false, false, false, 'V'})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelShapeRule(L"撤销", TriggerChannel::Green, BuiltinShapeType::ShapeZ, false, {true, false, false, false, 'Z'})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelShapeRule(L"重做", TriggerChannel::Green, BuiltinShapeType::ShapeZ, true, {true, false, false, false, 'Y'})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelShapeRule(L"保存", TriggerChannel::Green, BuiltinShapeType::ShapeS, false, {true, false, false, false, 'S'})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelShapeRule(L"手势说明悬浮窗", TriggerChannel::Green, BuiltinShapeType::ShapeO, false, {}, ActionType::ToggleCheatSheet)},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelDirRule(L"方向键 上", TriggerChannel::Green, DirectionType::Up, ActionType::Hotkey, {false, false, false, false, VK_UP})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelDirRule(L"方向键 下", TriggerChannel::Green, DirectionType::Down, ActionType::Hotkey, {false, false, false, false, VK_DOWN})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelDirRule(L"方向键 左", TriggerChannel::Green, DirectionType::Left, ActionType::Hotkey, {false, false, false, false, VK_LEFT})},
-        {L"绿键 · 常用编辑与方向", true, MakeChannelDirRule(L"方向键 右", TriggerChannel::Green, DirectionType::Right, ActionType::Hotkey, {false, false, false, false, VK_RIGHT})},
+        // 绿键 · 编辑导航与方向 (15 rules, defaultChecked=true)
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"复制", TriggerChannel::Green, BuiltinShapeType::ShapeC, false, {true, false, false, false, 'C'})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"粘贴", TriggerChannel::Green, BuiltinShapeType::ShapeV, false, {true, false, false, false, 'V'})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"撤销", TriggerChannel::Green, BuiltinShapeType::ShapeZ, false, {true, false, false, false, 'Z'})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"重做", TriggerChannel::Green, BuiltinShapeType::ShapeZ, true, {true, false, false, false, 'Y'})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"全选", TriggerChannel::Green, BuiltinShapeType::Caret, false, {true, false, false, false, 'A'})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"保存", TriggerChannel::Green, BuiltinShapeType::ShapeS, false, {true, false, false, false, 'S'})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"退格删除", TriggerChannel::Green, BuiltinShapeType::ShapeL, true, {false, false, false, false, VK_BACK})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"回车确认", TriggerChannel::Green, BuiltinShapeType::ShapeL, false, {false, false, false, false, VK_RETURN})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"后退", TriggerChannel::Green, BuiltinShapeType::ChevronLeft, false, {false, false, false, false, VK_BROWSER_BACK})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"前进", TriggerChannel::Green, BuiltinShapeType::ChevronRight, false, {false, false, false, false, VK_BROWSER_FORWARD})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelShapeRule(L"手势说明悬浮窗", TriggerChannel::Green, BuiltinShapeType::ShapeO, false, {}, ActionType::ToggleCheatSheet)},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelDirRule(L"方向键 上", TriggerChannel::Green, DirectionType::Up, ActionType::Hotkey, {false, false, false, false, VK_UP})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelDirRule(L"方向键 下", TriggerChannel::Green, DirectionType::Down, ActionType::Hotkey, {false, false, false, false, VK_DOWN})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelDirRule(L"方向键 左", TriggerChannel::Green, DirectionType::Left, ActionType::Hotkey, {false, false, false, false, VK_LEFT})},
+        {L"绿键 · 编辑导航与方向", true, MakeChannelDirRule(L"方向键 右", TriggerChannel::Green, DirectionType::Right, ActionType::Hotkey, {false, false, false, false, VK_RIGHT})},
 
-        // 黄键 · 标签与选区截图 (8 rules, defaultChecked=true)
-        {L"黄键 · 标签与选区截图", true, MakeChannelShapeRule(L"关闭标签页", TriggerChannel::Yellow, BuiltinShapeType::ShapeW, false, {true, false, false, false, 'W'})},
-        {L"黄键 · 标签与选区截图", true, MakeChannelShapeRule(L"恢复误关标签页", TriggerChannel::Yellow, BuiltinShapeType::ShapeW, true, {true, false, true, false, 'T'})},
-        {L"黄键 · 标签与选区截图", true, MakeChannelShapeRule(L"刷新页面", TriggerChannel::Yellow, BuiltinShapeType::ShapeO, false, {false, false, false, false, VK_F5})},
-        {L"黄键 · 标签与选区截图", true, MakeChannelShapeRule(L"区域截图", TriggerChannel::Yellow, BuiltinShapeType::ShapeS, false, {false, false, true, true, 'S'})},
-        {L"黄键 · 标签与选区截图", true, MakeChannelDirRule(L"选区 上 (Shift+↑)", TriggerChannel::Yellow, DirectionType::Up, ActionType::Hotkey, {false, false, true, false, VK_UP})},
-        {L"黄键 · 标签与选区截图", true, MakeChannelDirRule(L"选区 下 (Shift+↓)", TriggerChannel::Yellow, DirectionType::Down, ActionType::Hotkey, {false, false, true, false, VK_DOWN})},
-        {L"黄键 · 标签与选区截图", true, MakeChannelDirRule(L"选区 左 (Shift+←)", TriggerChannel::Yellow, DirectionType::Left, ActionType::Hotkey, {false, false, true, false, VK_LEFT})},
-        {L"黄键 · 标签与选区截图", true, MakeChannelDirRule(L"选区 右 (Shift+→)", TriggerChannel::Yellow, DirectionType::Right, ActionType::Hotkey, {false, false, true, false, VK_RIGHT})},
+        // 黄键 · 标签浏览与选区 (12 rules, defaultChecked=true)
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"关闭标签页", TriggerChannel::Yellow, BuiltinShapeType::ShapeW, false, {true, false, false, false, 'W'})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"恢复误关标签页", TriggerChannel::Yellow, BuiltinShapeType::ShapeW, true, {true, false, true, false, 'T'})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"新建标签页", TriggerChannel::Yellow, BuiltinShapeType::Caret, false, {true, false, false, false, 'T'})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"上一个标签页", TriggerChannel::Yellow, BuiltinShapeType::ChevronLeft, false, {true, false, true, false, VK_TAB})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"下一个标签页", TriggerChannel::Yellow, BuiltinShapeType::ChevronRight, false, {true, false, false, false, VK_TAB})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"刷新页面", TriggerChannel::Yellow, BuiltinShapeType::ShapeO, false, {false, false, false, false, VK_F5})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"区域截图", TriggerChannel::Yellow, BuiltinShapeType::ShapeS, false, {false, false, true, true, 'S'})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelShapeRule(L"剪切", TriggerChannel::Yellow, BuiltinShapeType::ShapeC, false, {true, false, false, false, 'X'})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelDirRule(L"选区 上 (Shift+↑)", TriggerChannel::Yellow, DirectionType::Up, ActionType::Hotkey, {false, false, true, false, VK_UP})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelDirRule(L"选区 下 (Shift+↓)", TriggerChannel::Yellow, DirectionType::Down, ActionType::Hotkey, {false, false, true, false, VK_DOWN})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelDirRule(L"选区 左 (Shift+←)", TriggerChannel::Yellow, DirectionType::Left, ActionType::Hotkey, {false, false, true, false, VK_LEFT})},
+        {L"黄键 · 标签浏览与选区", true, MakeChannelDirRule(L"选区 右 (Shift+→)", TriggerChannel::Yellow, DirectionType::Right, ActionType::Hotkey, {false, false, true, false, VK_RIGHT})},
 
-        // 红键 · 窗口与系统控制 (4 rules, defaultChecked=true)
-        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"关闭当前窗口", TriggerChannel::Red, BuiltinShapeType::ShapeW, false, {false, true, false, false, VK_F4})},
-        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"锁定屏幕", TriggerChannel::Red, BuiltinShapeType::ShapeL, false, {false, false, false, true, 'L'})},
+        // 红键 · 窗口与系统控制 (10 rules, defaultChecked=true)
         {L"红键 · 窗口与系统控制", true, MakeChannelDirRule(L"呼出/收起触摸键盘", TriggerChannel::Red, DirectionType::Up, ActionType::ToggleTouchKeyboard)},
         {L"红键 · 窗口与系统控制", true, MakeChannelDirRule(L"呼出/收起虚拟触摸板", TriggerChannel::Red, DirectionType::Down, ActionType::ToggleVirtualTouchpad)},
-
-        // 免按直触 · 手机边缘导航 (6 rules, defaultChecked=false)
-        {L"免按直触 · 手机边缘导航", false, MakeEdgeRule(L"左边缘返回", EdgeGestureType::LeftSwipeRight, {false, false, false, false, VK_BROWSER_BACK})},
-        {L"免按直触 · 手机边缘导航", false, MakeEdgeRule(L"右边缘返回", EdgeGestureType::RightSwipeLeft, {false, false, false, false, VK_BROWSER_BACK})},
-        {L"免按直触 · 手机边缘导航", false, MakeEdgeRule(L"底边回桌面", EdgeGestureType::BottomSwipeUp, {false, false, false, true, 'D'})},
-        {L"免按直触 · 手机边缘导航", false, MakeEdgeRule(L"底边停顿多任务", EdgeGestureType::BottomSwipeUpHold, {false, false, false, true, VK_TAB})},
-        {L"免按直触 · 手机边缘导航", false, MakeEdgeRule(L"底边左滑切应用", EdgeGestureType::BottomSwipeLeft, {false, true, false, false, VK_TAB})},
-        {L"免按直触 · 手机边缘导航", false, MakeEdgeRule(L"底边右滑反向切应用", EdgeGestureType::BottomSwipeRight, {false, true, true, false, VK_TAB})},
+        {L"红键 · 窗口与系统控制", true, MakeChannelDirRule(L"显示桌面", TriggerChannel::Red, DirectionType::Left, ActionType::Hotkey, {false, false, false, true, 'D'})},
+        {L"红键 · 窗口与系统控制", true, MakeChannelDirRule(L"任务视图", TriggerChannel::Red, DirectionType::Right, ActionType::Hotkey, {false, false, false, true, VK_TAB})},
+        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"上一应用", TriggerChannel::Red, BuiltinShapeType::ChevronLeft, false, {false, true, true, false, VK_TAB})},
+        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"下一应用", TriggerChannel::Red, BuiltinShapeType::ChevronRight, false, {false, true, false, false, VK_TAB})},
+        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"最大化/还原窗口", TriggerChannel::Red, BuiltinShapeType::Caret, false, {}, ActionType::ToggleMaximize)},
+        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"最小化窗口", TriggerChannel::Red, BuiltinShapeType::ShapeM, false, {}, ActionType::MinimizeWindow)},
+        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"关闭当前窗口", TriggerChannel::Red, BuiltinShapeType::ShapeW, false, {false, true, false, false, VK_F4})},
+        {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"锁定屏幕", TriggerChannel::Red, BuiltinShapeType::ShapeL, false, {false, false, false, true, 'L'})},
     };
     return kCatalog;
 }
@@ -151,9 +154,6 @@ bool SameGestureAndScope(const GestureRule& a, const GestureRule& b) {
         a.triggerChannel != b.triggerChannel ||
         ToLowerAscii(a.targetProcess) != ToLowerAscii(b.targetProcess)) {
         return false;
-    }
-    if (a.kind == GestureKind::EdgeNavigation) {
-        return a.edgeGesture == b.edgeGesture;
     }
     if (a.fingerCount != b.fingerCount) {
         return false;
@@ -208,20 +208,26 @@ size_t AddSelectedPresets(AppConfig& cfg,
 }
 
 void PopulateFirstRunDefaultRules(AppConfig& cfg) {
-    // 12 zero-conflict core defaults (Green 5 / Yellow 4 / Red 3).
+    // 18 zero-conflict core defaults (Green 7 / Yellow 5 / Red 6).
     const wchar_t* defaultNames[] = {
         L"复制",
         L"粘贴",
         L"撤销",
         L"重做",
+        L"后退",
+        L"前进",
         L"手势说明悬浮窗",
         L"关闭标签页",
         L"恢复误关标签页",
+        L"上一个标签页",
+        L"下一个标签页",
         L"刷新页面",
-        L"区域截图",
-        L"关闭当前窗口",
         L"呼出/收起触摸键盘",
         L"呼出/收起虚拟触摸板",
+        L"显示桌面",
+        L"任务视图",
+        L"下一应用",
+        L"关闭当前窗口",
     };
 
     const auto& catalog = GetCommonPresetCatalog();

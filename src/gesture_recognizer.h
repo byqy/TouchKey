@@ -26,8 +26,7 @@ struct TouchFrame {
 enum class GestureKind {
     Direction = 0,
     BuiltinShape = 1,
-    CustomShape = 2,
-    EdgeNavigation = 3
+    CustomShape = 2
 };
 
 enum class TriggerChannel {
@@ -35,16 +34,6 @@ enum class TriggerChannel {
     Green = 1,
     Yellow = 2,
     Red = 3
-};
-
-enum class EdgeGestureType {
-    LeftSwipeRight = 0,     // 左边缘向右滑（返回）
-    RightSwipeLeft = 1,     // 右边缘向左滑（返回）
-    BottomSwipeUp = 2,      // 底边缘快速上滑（桌面）
-    BottomSwipeUpHold = 3,  // 底边缘上滑停顿（多任务）
-    BottomSwipeLeft = 4,    // 底边缘向左滑（切换应用）
-    BottomSwipeRight = 5,   // 底边缘向右滑（切换应用）
-    TopSwipeDown = 6        // 顶边缘向下滑
 };
 
 enum class DirectionType {
@@ -61,10 +50,14 @@ enum class BuiltinShapeType {
     ShapeO = 3,
     ShapeV = 4,
     ShapeC = 5,
-    ShapeW = 6
+    ShapeW = 6,
+    ChevronRight = 7,
+    ChevronLeft = 8,
+    Caret = 9,
+    ShapeM = 10
 };
 
-constexpr int kBuiltinShapeCount = 7;
+constexpr int kBuiltinShapeCount = 11;
 
 struct HotkeySpec {
     bool ctrl = false;
@@ -89,11 +82,10 @@ struct GestureRule {
     uint64_t id = 0;
     std::wstring name;
     bool enabled = true;
-    int fingerCount = 2; // 1 (edge), 2, 3, or 4
+    int fingerCount = 2; // 1 (color channel), 2, 3, or 4
     GestureKind kind = GestureKind::Direction;
     DirectionType direction = DirectionType::Down;
     BuiltinShapeType builtinShape = BuiltinShapeType::ShapeS;
-    EdgeGestureType edgeGesture = EdgeGestureType::LeftSwipeRight;
     TriggerChannel triggerChannel = TriggerChannel::None;
     bool reverseShape = false;
     std::vector<Point2D> customPoints; // normalized template points
@@ -141,7 +133,6 @@ private:
     bool allowSingleFingerAnywhere_ = false;
     bool active_ = false;
     bool frozen_ = false;
-    bool singleFingerEdgeEligible_ = false;
     int peakFingerCount_ = 0;
     float screenAspect_ = 1.0f;
     uint64_t startTimeMs_ = 0;
@@ -171,15 +162,11 @@ bool ClassifyDirection(const std::vector<Point2D>& stroke,
                        float& outStraightness,
                        float& outNetDist);
 
-bool ClassifyEdgeGesture(const CompletedStroke& stroke,
-                         EdgeGestureType& outEdge,
-                         float& outStraightness);
-
+bool IsBuiltinShapeReversible(BuiltinShapeType shape);
 std::wstring TriggerChannelDisplayName(TriggerChannel ch);
 std::wstring TriggerChannelShortBadge(TriggerChannel ch);
 std::wstring DirectionDisplayName(DirectionType dir);
 std::wstring BuiltinShapeDisplayName(BuiltinShapeType shape, bool reversed = false);
-std::wstring EdgeGestureDisplayName(EdgeGestureType edge);
 std::wstring RuleGestureDisplayText(const GestureRule& rule);
 
 struct ContinuousArrowEvent {

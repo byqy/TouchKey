@@ -390,8 +390,9 @@ bool ParseHotkeyObject(JsonParser& p, HotkeySpec& outHk) {
     }
 }
 
-bool ParseRuleObject(JsonParser& p, GestureRule& outRule) {
+bool ParseRuleObject(JsonParser& p, GestureRule& outRule, bool& outSkipLegacyRule) {
     outRule = {};
+    outSkipLegacyRule = false;
     if (!p.Expect('{')) {
         return false;
     }
@@ -418,8 +419,14 @@ bool ParseRuleObject(JsonParser& p, GestureRule& outRule) {
         } else if (key == "kind") {
             double v = 0.0;
             if (!p.ParseNumber(v)) return false;
-            const int kv = std::clamp(static_cast<int>(std::llround(v)), 0, 3);
-            outRule.kind = static_cast<GestureKind>(kv);
+            const int rawKind = static_cast<int>(std::llround(v));
+            if (rawKind == 3) {
+                // Legacy EdgeNavigation rule removed in v1.1; skip silently on load.
+                outSkipLegacyRule = true;
+            } else {
+                const int kv = std::clamp(rawKind, 0, 2);
+                outRule.kind = static_cast<GestureKind>(kv);
+            }
         } else if (key == "direction") {
             double v = 0.0;
             if (!p.ParseNumber(v)) return false;
@@ -431,10 +438,7 @@ bool ParseRuleObject(JsonParser& p, GestureRule& outRule) {
             const int sv = std::clamp(static_cast<int>(std::llround(v)), 0, kBuiltinShapeCount - 1);
             outRule.builtinShape = static_cast<BuiltinShapeType>(sv);
         } else if (key == "edgeGesture") {
-            double v = 0.0;
-            if (!p.ParseNumber(v)) return false;
-            const int ev = std::clamp(static_cast<int>(std::llround(v)), 0, 6);
-            outRule.edgeGesture = static_cast<EdgeGestureType>(ev);
+            if (!p.SkipValue()) return false;
         } else if (key == "triggerChannel") {
             double v = 0.0;
             if (!p.ParseNumber(v)) return false;
@@ -553,7 +557,6 @@ std::string SerializeConfigJson(const AppConfig& config) {
         oss << "      \"kind\": " << static_cast<int>(r.kind) << ",\n";
         oss << "      \"direction\": " << static_cast<int>(r.direction) << ",\n";
         oss << "      \"builtinShape\": " << static_cast<int>(r.builtinShape) << ",\n";
-        oss << "      \"edgeGesture\": " << static_cast<int>(r.edgeGesture) << ",\n";
         oss << "      \"triggerChannel\": " << static_cast<int>(r.triggerChannel) << ",\n";
         oss << "      \"reverseShape\": " << (r.reverseShape ? "true" : "false") << ",\n";
         oss << "      \"customPoints\": [";
@@ -665,11 +668,14 @@ bool DeserializeConfigJson(const std::string& jsonText, AppConfig& outConfig, st
             if (!p.Peek(']')) {
                 while (true) {
                     GestureRule r;
-                    if (!ParseRuleObject(p, r)) {
+                    bool skipLegacy = false;
+                    if (!ParseRuleObject(p, r, skipLegacy)) {
                         outError = Utf8ToWide(p.Error());
                         return false;
                     }
-                    outConfig.rules.push_back(std::move(r));
+                    if (!skipLegacy) {
+                        outConfig.rules.push_back(std::move(r));
+                    }
                     if (p.Peek(',')) {
                         p.Expect(',');
                         continue;
