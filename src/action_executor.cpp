@@ -1,0 +1,1018 @@
+#include "action_executor.h"
+#include "autostart.h"
+#include "config.h"
+
+#include <dwmapi.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shldisp.h>
+#include <uiautomation.h>
+
+#include <algorithm>
+#include <cwctype>
+#include <mutex>
+#include <set>
+#include <thread>
+
+namespace touchkey {
+
+namespace {
+
+CheatSheetToggleFn g_cheatSheetToggleFn = nullptr;
+std::mutex g_desktopStateMutex;
+std::vector<HWND> g_desktopSavedWindows;
+
+// ITipInvocation COM interface for reliably toggling Windows 10/11 Touch Keyboard.
+const CLSID kClsidUiHostNoLaunch = {
+    0x4CE576FA, 0x83DC, 0x4F88, {0x95, 0x1C, 0x9D, 0x07, 0x82, 0xB4, 0xE3, 0x76}
+};
+const IID kIidITipInvocation = {
+    0x37C994E7, 0x432B, 0x4834, {0xA2, 0xF7, 0xDC, 0xE1, 0xF1, 0x3B, 0x83, 0x4B}
+};
+
+struct ITipInvocation : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Toggle(HWND hwnd) = 0;
+};
+
+std::wstring ToLowerCopy(const std::wstring& s) {
+    std::wstring out = s;
+    for (auto& ch : out) {
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    }
+    return out;
+}
+
+bool IsExtendedKey(uint16_t vk) {
+    switch (vk) {
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_APPS:
+    case VK_INSERT:
+    case VK_DELETE:
+    case VK_HOME:
+    case VK_END:
+    case VK_PRIOR:
+    case VK_NEXT:
+    case VK_LEFT:
+    case VK_RIGHT:
+    case VK_UP:
+    case VK_DOWN:
+    case VK_DIVIDE:
+    case VK_NUMLOCK:
+    case VK_RCONTROL:
+    case VK_RMENU:
+    case VK_MEDIA_NEXT_TRACK:
+    case VK_MEDIA_PREV_TRACK:
+    case VK_MEDIA_STOP:
+    case VK_MEDIA_PLAY_PAUSE:
+    case VK_VOLUME_MUTE:
+    case VK_VOLUME_DOWN:
+    case VK_VOLUME_UP:
+    case VK_BROWSER_BACK:
+    case VK_BROWSER_FORWARD:
+    case VK_BROWSER_REFRESH:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsShellWindowClass(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[128] = {};
+    if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) {
+        return false;
+    }
+    return wcscmp(cls, L"Progman") == 0 ||
+           wcscmp(cls, L"WorkerW") == 0 ||
+           wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+bool IsSwitchableAppWindow(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd)) {
+        return false;
+    }
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+        return false;
+    }
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TOOLWINDOW) {
+        return false;
+    }
+    if (IsShellWindowClass(hwnd)) {
+        return false;
+    }
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    if (GetWindowTextLengthW(hwnd) <= 0) {
+        return false;
+    }
+    if (GetProcessExeLowerFromHwnd(hwnd) == L"touchkey.exe") {
+        return false;
+    }
+    return true;
+}
+
+BOOL CALLBACK CollectSwitchableWindowsProc(HWND hwnd, LPARAM lParam) {
+    if (IsSwitchableAppWindow(hwnd)) {
+        auto* list = reinterpret_cast<std::vector<HWND>*>(lParam);
+        list->push_back(hwnd);
+    }
+    return TRUE;
+}
+
+bool SwitchAppWindow(bool reverse) {
+    std::vector<HWND> windows;
+    EnumWindows(CollectSwitchableWindowsProc, reinterpret_cast<LPARAM>(&windows));
+    if (windows.size() < 2) {
+        return false;
+    }
+    HWND target = reverse ? windows.back() : windows[1];
+    if (!target || !IsWindow(target)) {
+        return false;
+    }
+    if (IsIconic(target)) {
+        ShowWindow(target, SW_RESTORE);
+    }
+    AllowSetForegroundWindow(ASFW_ANY);
+    SwitchToThisWindow(target, TRUE);
+    SetForegroundWindow(target);
+    return true;
+}
+
+bool IsDesktopMinimizableWindow(HWND hwnd) {
+    if (!hwnd || !IsWindowVisible(hwnd)) {
+        return false;
+    }
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+        return false;
+    }
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TOOLWINDOW) {
+        return false;
+    }
+    if (IsShellWindowClass(hwnd)) {
+        return false;
+    }
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    if (GetWindowTextLengthW(hwnd) <= 0) {
+        return false;
+    }
+    return true;
+}
+
+BOOL CALLBACK CollectMinimizableWindowsProc(HWND hwnd, LPARAM lParam) {
+    if (IsDesktopMinimizableWindow(hwnd) && !IsIconic(hwnd)) {
+        auto* list = reinterpret_cast<std::vector<HWND>*>(lParam);
+        list->push_back(hwnd);
+    }
+    return TRUE;
+}
+
+bool ExecuteToggleDesktop() {
+    std::lock_guard<std::mutex> lock(g_desktopStateMutex);
+
+    std::vector<HWND> activeWindows;
+    EnumWindows(CollectMinimizableWindowsProc, reinterpret_cast<LPARAM>(&activeWindows));
+
+    if (!activeWindows.empty()) {
+        g_desktopSavedWindows = activeWindows;
+        for (HWND h : activeWindows) {
+            ShowWindowAsync(h, SW_MINIMIZE);
+        }
+        LogLine(L"显示桌面：已最小化 " + std::to_wstring(activeWindows.size()) + L" 个窗口");
+        return true;
+    }
+
+    std::vector<HWND> toRestore;
+    for (HWND h : g_desktopSavedWindows) {
+        if (h && IsWindow(h) && IsIconic(h)) {
+            toRestore.push_back(h);
+        }
+    }
+    g_desktopSavedWindows.clear();
+
+    if (toRestore.empty()) {
+        LogLine(L"还原桌面：没有可恢复的已保存窗口");
+        return true;
+    }
+
+    for (auto it = toRestore.rbegin(); it != toRestore.rend(); ++it) {
+        ShowWindowAsync(*it, SW_RESTORE);
+    }
+    AllowSetForegroundWindow(ASFW_ANY);
+    SwitchToThisWindow(toRestore.front(), TRUE);
+    SetForegroundWindow(toRestore.front());
+    LogLine(L"还原桌面：已恢复 " + std::to_wstring(toRestore.size()) + L" 个窗口");
+    return true;
+}
+
+bool ExecuteNativeShortcut(NativeShortcutKind kind, HWND foregroundHwnd, std::wstring& outError) {
+    switch (kind) {
+    case NativeShortcutKind::ToggleDesktop:
+        if (!ExecuteToggleDesktop()) {
+            outError = L"显示桌面失败";
+            return false;
+        }
+        return true;
+    case NativeShortcutKind::TaskView: {
+        HINSTANCE res = ShellExecuteW(nullptr, L"open", L"explorer.exe",
+                                      L"shell:::{3080F90E-D7AD-11D9-BD98-0000947B0257}",
+                                      nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(res) <= 32) {
+            outError = L"打开任务视图失败";
+            return false;
+        }
+        return true;
+    }
+    case NativeShortcutKind::ScreenClip: {
+        HINSTANCE res = ShellExecuteW(nullptr, L"open", L"ms-screenclip:",
+                                      nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(res) <= 32) {
+            outError = L"启动系统截图失败";
+            return false;
+        }
+        return true;
+    }
+    case NativeShortcutKind::LockScreen:
+        if (!LockWorkStation()) {
+            outError = L"锁屏失败，错误码: " + std::to_wstring(GetLastError());
+            return false;
+        }
+        return true;
+    case NativeShortcutKind::SwitchWindowNext:
+        if (!SwitchAppWindow(false)) {
+            outError = L"没有可切换的其他窗口";
+            return false;
+        }
+        return true;
+    case NativeShortcutKind::SwitchWindowPrev:
+        if (!SwitchAppWindow(true)) {
+            outError = L"没有可切换的其他窗口";
+            return false;
+        }
+        return true;
+    case NativeShortcutKind::CloseForeground:
+        if (!foregroundHwnd || !IsWindow(foregroundHwnd) || IsShellWindowClass(foregroundHwnd)) {
+            outError = L"当前没有可关闭的应用窗口";
+            return false;
+        }
+        return PostMessageW(foregroundHwnd, WM_CLOSE, 0, 0) != FALSE;
+    case NativeShortcutKind::None:
+        break;
+    }
+    return false;
+}
+
+INPUT MakeKeyInput(uint16_t vk, bool keyUp) {
+    INPUT inp = {};
+    inp.type = INPUT_KEYBOARD;
+    inp.ki.wVk = vk;
+    inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    DWORD flags = 0;
+    if (IsExtendedKey(vk)) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if (keyUp) {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    inp.ki.dwFlags = flags;
+    return inp;
+}
+
+bool SendSingleKey(uint16_t vk, bool keyUp) {
+    INPUT inp = MakeKeyInput(vk, keyUp);
+    const UINT sent = SendInput(1, &inp, sizeof(INPUT));
+    return sent == 1;
+}
+
+void SendHotkeyWorker(HotkeySpec hk) {
+    // Allow Windows touch pointer-up teardown to settle before injecting keyboard events.
+    Sleep(45);
+
+    std::vector<uint16_t> mods;
+    if (hk.ctrl) mods.push_back(VK_LCONTROL);
+    if (hk.alt) mods.push_back(VK_LMENU);
+    if (hk.shift) mods.push_back(VK_LSHIFT);
+    if (hk.win) mods.push_back(VK_LWIN);
+
+    bool ok = true;
+    DWORD lastErr = 0;
+    for (uint16_t m : mods) {
+        if (!SendSingleKey(m, false)) {
+            ok = false;
+            lastErr = GetLastError();
+        }
+    }
+
+    if (hk.vk != 0) {
+        if (!mods.empty()) {
+            Sleep(20);
+        }
+        if (!SendSingleKey(hk.vk, false)) {
+            ok = false;
+            lastErr = GetLastError();
+        }
+        Sleep(25);
+        if (!SendSingleKey(hk.vk, true)) {
+            ok = false;
+            lastErr = GetLastError();
+        }
+        if (!mods.empty()) {
+            Sleep(20);
+        }
+    } else {
+        Sleep(25);
+    }
+
+    for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
+        if (!SendSingleKey(*it, true)) {
+            ok = false;
+            lastErr = GetLastError();
+        }
+    }
+
+    if (!ok) {
+        LogLine(L"SendInput 未能完整发送按键 (err=" + std::to_wstring(lastErr) +
+                L"，可能目标窗口具有更高权限，请尝试以管理员身份运行 TouchKey): " +
+                FormatHotkeyText(hk));
+    }
+}
+
+bool ToggleTouchKeyboardImpl(std::wstring& outError) {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool needUninit = SUCCEEDED(hr);
+
+    ITipInvocation* tip = nullptr;
+    hr = CoCreateInstance(kClsidUiHostNoLaunch, nullptr, CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER,
+                          kIidITipInvocation, reinterpret_cast<void**>(&tip));
+    if (SUCCEEDED(hr) && tip) {
+        hr = tip->Toggle(GetDesktopWindow());
+        tip->Release();
+        if (needUninit) {
+            CoUninitialize();
+        }
+        if (SUCCEEDED(hr)) {
+            return true;
+        }
+    }
+    if (needUninit) {
+        CoUninitialize();
+    }
+
+    // Fallback: launch TabTip.exe directly.
+    const wchar_t* tabTipPath = L"C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe";
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", tabTipPath, nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(res) > 32) {
+        return true;
+    }
+    outError = L"无法呼出系统触摸键盘";
+    return false;
+}
+
+bool ContainsVirtualTouchpadKeyword(const std::wstring& lower) {
+    return lower.find(L"virtual touchpad") != std::wstring::npos ||
+           lower.find(L"虚拟触摸板") != std::wstring::npos ||
+           lower.find(L"虛擬觸控板") != std::wstring::npos ||
+           lower.find(L"仮想タッチパッド") != std::wstring::npos;
+}
+
+bool ContainsTouchpadKeyword(const std::wstring& lower) {
+    return lower.find(L"touchpad") != std::wstring::npos ||
+           lower.find(L"触摸板") != std::wstring::npos ||
+           lower.find(L"觸控板") != std::wstring::npos ||
+           lower.find(L"タッチパッド") != std::wstring::npos;
+}
+
+bool IsWindowStillVisiblyOpen(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return false;
+    }
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    RECT rc = {};
+    if (!GetWindowRect(hwnd, &rc)) {
+        return false;
+    }
+    if ((rc.right - rc.left) < 40 || (rc.bottom - rc.top) < 40) {
+        return false;
+    }
+    return true;
+}
+
+bool WaitUntilWindowClosed(HWND hwnd, int maxPolls, DWORD stepMs) {
+    for (int i = 0; i < maxPolls; ++i) {
+        if (!IsWindowStillVisiblyOpen(hwnd)) {
+            return true;
+        }
+        Sleep(stepMs);
+    }
+    return !IsWindowStillVisiblyOpen(hwnd);
+}
+
+bool TryCloseViaUIAutomation(HWND frameHwnd) {
+    if (!frameHwnd || !IsWindowStillVisiblyOpen(frameHwnd)) {
+        return true;
+    }
+
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    const bool needUninit = SUCCEEDED(hr);
+
+    bool closed = false;
+    IUIAutomation* uia = nullptr;
+    IUIAutomationElement* rootElem = nullptr;
+    IUIAutomationWindowPattern* winPat = nullptr;
+    IUIAutomationCondition* condCloseId = nullptr;
+    IUIAutomationCondition* condButton = nullptr;
+    IUIAutomationCondition* condAnd = nullptr;
+    IUIAutomationElement* closeBtn = nullptr;
+    IUIAutomationInvokePattern* invokePat = nullptr;
+
+    hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
+    if (SUCCEEDED(hr) && uia) {
+        hr = uia->ElementFromHandle(frameHwnd, &rootElem);
+    }
+
+    // First try language-independent WindowPattern::Close().
+    if (SUCCEEDED(hr) && rootElem) {
+        if (SUCCEEDED(rootElem->GetCurrentPatternAs(UIA_WindowPatternId, IID_PPV_ARGS(&winPat))) && winPat) {
+            if (SUCCEEDED(winPat->Close())) {
+                closed = WaitUntilWindowClosed(frameHwnd, 4, 20);
+            }
+        }
+    }
+
+    // Second try language-independent UWP titlebar Close button (AutomationId="Close" & ControlType=Button).
+    if (!closed && rootElem && uia) {
+        VARIANT varClose;
+        VariantInit(&varClose);
+        varClose.vt = VT_BSTR;
+        varClose.bstrVal = SysAllocString(L"Close");
+
+        VARIANT varBtn;
+        VariantInit(&varBtn);
+        varBtn.vt = VT_I4;
+        varBtn.lVal = UIA_ButtonControlTypeId;
+
+        if (varClose.bstrVal != nullptr &&
+            SUCCEEDED(uia->CreatePropertyCondition(UIA_AutomationIdPropertyId, varClose, &condCloseId)) &&
+            condCloseId &&
+            SUCCEEDED(uia->CreatePropertyCondition(UIA_ControlTypePropertyId, varBtn, &condButton)) &&
+            condButton &&
+            SUCCEEDED(uia->CreateAndCondition(condCloseId, condButton, &condAnd)) &&
+            condAnd) {
+            if (SUCCEEDED(rootElem->FindFirst(TreeScope_Descendants, condAnd, &closeBtn)) && closeBtn) {
+                if (SUCCEEDED(closeBtn->GetCurrentPatternAs(UIA_InvokePatternId, IID_PPV_ARGS(&invokePat))) && invokePat) {
+                    if (SUCCEEDED(invokePat->Invoke())) {
+                        closed = WaitUntilWindowClosed(frameHwnd, 4, 20);
+                    }
+                }
+            }
+        }
+
+        VariantClear(&varClose);
+        VariantClear(&varBtn);
+    }
+
+    if (invokePat) invokePat->Release();
+    if (closeBtn) closeBtn->Release();
+    if (condAnd) condAnd->Release();
+    if (condButton) condButton->Release();
+    if (condCloseId) condCloseId->Release();
+    if (winPat) winPat->Release();
+    if (rootElem) rootElem->Release();
+    if (uia) uia->Release();
+    if (needUninit) CoUninitialize();
+    return closed;
+}
+
+std::wstring GetWindowClassStr(HWND hwnd) {
+    wchar_t cls[128] = {};
+    const int len = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+    return (len > 0) ? std::wstring(cls, static_cast<size_t>(len)) : std::wstring();
+}
+
+std::wstring GetWindowTitleStr(HWND hwnd) {
+    wchar_t titleBuf[256] = {};
+    const int len = GetWindowTextW(hwnd, titleBuf, static_cast<int>(std::size(titleBuf)));
+    return (len > 0) ? std::wstring(titleBuf, static_cast<size_t>(len)) : std::wstring();
+}
+
+bool ToggleVirtualTouchpadImpl(std::wstring& outError) {
+    struct TouchpadMatch {
+        HWND target = nullptr;
+        HWND frame = nullptr;
+        int score = 0;
+        VirtualTouchpadWindowInfo info;
+    };
+
+    struct ChildEnumCtx {
+        HWND frame = nullptr;
+        VirtualTouchpadWindowInfo baseInfo;
+        bool sawCoreWindow = false;
+        TouchpadMatch* best = nullptr;
+    };
+
+    TouchpadMatch best;
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* bestOut = reinterpret_cast<TouchpadMatch*>(lp);
+        if (!IsWindowStillVisiblyOpen(hwnd)) {
+            return TRUE;
+        }
+
+        VirtualTouchpadWindowInfo info;
+        info.topClass = GetWindowClassStr(hwnd);
+        if (info.topClass.empty()) {
+            return TRUE;
+        }
+        info.topTitle = GetWindowTitleStr(hwnd);
+        info.topExeLower = GetProcessExeLowerFromHwnd(hwnd);
+        info.topIsTopMost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+        if (info.topClass == L"ApplicationFrameWindow") {
+            ChildEnumCtx ctx;
+            ctx.frame = hwnd;
+            ctx.baseInfo = info;
+            ctx.best = bestOut;
+
+            EnumChildWindows(hwnd, [](HWND child, LPARAM clp) -> BOOL {
+                auto* c = reinterpret_cast<ChildEnumCtx*>(clp);
+                const std::wstring childClass = GetWindowClassStr(child);
+                if (childClass != L"Windows.UI.Core.CoreWindow") {
+                    return TRUE;
+                }
+                c->sawCoreWindow = true;
+
+                VirtualTouchpadWindowInfo cand = c->baseInfo;
+                cand.childClass = childClass;
+                cand.childTitle = GetWindowTitleStr(child);
+                cand.childExeLower = GetProcessExeLowerFromHwnd(child);
+
+                const int score = ScoreVirtualTouchpadWindow(cand);
+                if (score > c->best->score) {
+                    c->best->target = child;
+                    c->best->frame = c->frame;
+                    c->best->score = score;
+                    c->best->info = std::move(cand);
+                }
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&ctx));
+
+            if (!ctx.sawCoreWindow) {
+                const int score = ScoreVirtualTouchpadWindow(info);
+                if (score > bestOut->score) {
+                    bestOut->target = hwnd;
+                    bestOut->frame = hwnd;
+                    bestOut->score = score;
+                    bestOut->info = std::move(info);
+                }
+            }
+        } else {
+            const int score = ScoreVirtualTouchpadWindow(info);
+            if (score > bestOut->score) {
+                bestOut->target = hwnd;
+                bestOut->frame = hwnd;
+                bestOut->score = score;
+                bestOut->info = std::move(info);
+            }
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&best));
+
+    if (best.score > 0 && best.target) {
+        PostMessageW(best.target, WM_CLOSE, 0, 0);
+        if (best.frame && best.frame != best.target) {
+            PostMessageW(best.frame, WM_SYSCOMMAND, SC_CLOSE, 0);
+            PostMessageW(best.frame, WM_CLOSE, 0, 0);
+        }
+
+        const wchar_t* method = L"WM_CLOSE/SC_CLOSE";
+        HWND checkHwnd = best.frame ? best.frame : best.target;
+        if (!WaitUntilWindowClosed(checkHwnd, 7, 20)) {
+            if (TryCloseViaUIAutomation(checkHwnd)) {
+                method = L"UIAutomation";
+            } else {
+                method = L"WM_CLOSE+UIAutomation(pending)";
+            }
+        }
+
+        LogLine(L"已关闭虚拟触摸板 (score=" + std::to_wstring(best.score) +
+                L", childExe=" + (best.info.childExeLower.empty() ? best.info.topExeLower : best.info.childExeLower) +
+                L", method=" + std::wstring(method) + L")");
+        return true;
+    }
+
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", L"ms-virtualtouchpad:",
+                                  nullptr, nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<INT_PTR>(res) <= 32) {
+        outError = L"呼出系统虚拟触摸板失败（请确认设备支持触控）";
+        return false;
+    }
+    LogLine(L"已呼出虚拟触摸板 (ms-virtualtouchpad:)");
+    return true;
+}
+
+BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
+    if (!IsWindowVisible(hwnd)) {
+        return TRUE;
+    }
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) {
+        return TRUE;
+    }
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (exStyle & WS_EX_TOOLWINDOW) {
+        return TRUE;
+    }
+    int titleLen = GetWindowTextLengthW(hwnd);
+    if (titleLen <= 0) {
+        return TRUE;
+    }
+    std::wstring exe = GetProcessExeLowerFromHwnd(hwnd);
+    if (!exe.empty()) {
+        auto* setPtr = reinterpret_cast<std::set<std::wstring>*>(lParam);
+        setPtr->insert(exe);
+    }
+    return TRUE;
+}
+
+} // namespace
+
+const std::vector<VirtualKeyOption>& GetVirtualKeyCatalog() {
+    static const std::vector<VirtualKeyOption> kCatalog = {
+        // Letters A-Z
+        {'A', L"A"}, {'B', L"B"}, {'C', L"C"}, {'D', L"D"}, {'E', L"E"}, {'F', L"F"},
+        {'G', L"G"}, {'H', L"H"}, {'I', L"I"}, {'J', L"J"}, {'K', L"K"}, {'L', L"L"},
+        {'M', L"M"}, {'N', L"N"}, {'O', L"O"}, {'P', L"P"}, {'Q', L"Q"}, {'R', L"R"},
+        {'S', L"S"}, {'T', L"T"}, {'U', L"U"}, {'V', L"V"}, {'W', L"W"}, {'X', L"X"},
+        {'Y', L"Y"}, {'Z', L"Z"},
+        // Digits 0-9
+        {'0', L"0"}, {'1', L"1"}, {'2', L"2"}, {'3', L"3"}, {'4', L"4"},
+        {'5', L"5"}, {'6', L"6"}, {'7', L"7"}, {'8', L"8"}, {'9', L"9"},
+        // Function keys
+        {VK_F1, L"F1"}, {VK_F2, L"F2"}, {VK_F3, L"F3"}, {VK_F4, L"F4"},
+        {VK_F5, L"F5"}, {VK_F6, L"F6"}, {VK_F7, L"F7"}, {VK_F8, L"F8"},
+        {VK_F9, L"F9"}, {VK_F10, L"F10"}, {VK_F11, L"F11"}, {VK_F12, L"F12"},
+        // Control & editing keys
+        {VK_ESCAPE, L"Esc"},
+        {VK_TAB, L"Tab"},
+        {VK_RETURN, L"Enter"},
+        {VK_SPACE, L"Space"},
+        {VK_BACK, L"Backspace"},
+        {VK_DELETE, L"Delete"},
+        {VK_INSERT, L"Insert"},
+        // Navigation
+        {VK_UP, L"↑"},
+        {VK_DOWN, L"↓"},
+        {VK_LEFT, L"←"},
+        {VK_RIGHT, L"→"},
+        {VK_HOME, L"Home"},
+        {VK_END, L"End"},
+        {VK_PRIOR, L"PgUp"},
+        {VK_NEXT, L"PgDn"},
+        // Punctuation commonly used in shortcuts
+        {VK_OEM_MINUS, L"-"},
+        {VK_OEM_PLUS, L"="},
+        {VK_OEM_4, L"["},
+        {VK_OEM_6, L"]"},
+        {VK_OEM_1, L";"},
+        {VK_OEM_COMMA, L","},
+        {VK_OEM_PERIOD, L"."},
+        {VK_OEM_2, L"/"},
+        {VK_OEM_3, L"`"},
+        // Browser / navigation keys
+        {VK_BROWSER_BACK, L"浏览器后退 (返回)"},
+        {VK_BROWSER_FORWARD, L"浏览器前进"},
+        {VK_BROWSER_REFRESH, L"浏览器刷新"},
+        // Media keys
+        {VK_MEDIA_PLAY_PAUSE, L"播放/暂停"},
+        {VK_MEDIA_PREV_TRACK, L"上一首"},
+        {VK_MEDIA_NEXT_TRACK, L"下一首"},
+        {VK_VOLUME_UP, L"音量+"},
+        {VK_VOLUME_DOWN, L"音量-"},
+        {VK_VOLUME_MUTE, L"静音"},
+        // System
+        {VK_SNAPSHOT, L"PrtSc"},
+        {0, L"（仅修饰键 / 无主键）"},
+    };
+    return kCatalog;
+}
+
+std::wstring VirtualKeyDisplayName(uint16_t vk) {
+    if (vk == 0) {
+        return L"（无主键）";
+    }
+    for (const auto& item : GetVirtualKeyCatalog()) {
+        if (item.vk == vk) {
+            return item.label;
+        }
+    }
+    wchar_t buf[32] = {};
+    swprintf_s(buf, L"VK_0x%02X", vk);
+    return buf;
+}
+
+std::wstring FormatHotkeyText(const HotkeySpec& hk) {
+    std::wstring out;
+    auto appendPart = [&](const wchar_t* part) {
+        if (!out.empty()) out += L" + ";
+        out += part;
+    };
+    if (hk.ctrl) appendPart(L"Ctrl");
+    if (hk.alt) appendPart(L"Alt");
+    if (hk.shift) appendPart(L"Shift");
+    if (hk.win) appendPart(L"Win");
+    if (hk.vk != 0) {
+        const std::wstring keyName = VirtualKeyDisplayName(hk.vk);
+        appendPart(keyName.c_str());
+    }
+    if (out.empty()) {
+        return L"（未设置）";
+    }
+    return out;
+}
+
+std::wstring ActionTypeDisplayName(ActionType actionType) {
+    switch (actionType) {
+    case ActionType::Hotkey: return L"发送快捷键";
+    case ActionType::CloseWindow: return L"关闭前台窗口";
+    case ActionType::MinimizeWindow: return L"最小化前台窗口";
+    case ActionType::ToggleMaximize: return L"最大化/还原前台窗口";
+    case ActionType::ToggleTouchKeyboard: return L"呼出/收起触摸键盘";
+    case ActionType::RunCommand: return L"运行程序/命令";
+    case ActionType::ToggleCheatSheet: return L"显示/隐藏手势说明悬浮窗";
+    case ActionType::ToggleVirtualTouchpad: return L"呼出/收起虚拟触摸板";
+    }
+    return L"未知动作";
+}
+
+std::wstring RuleActionDisplayText(const GestureRule& rule) {
+    switch (rule.actionType) {
+    case ActionType::Hotkey:
+        return FormatHotkeyText(rule.hotkey);
+    case ActionType::RunCommand: {
+        if (rule.commandPath.empty()) return L"运行程序（未指定）";
+        const size_t pos = rule.commandPath.find_last_of(L"\\/");
+        const std::wstring base = (pos == std::wstring::npos) ? rule.commandPath : rule.commandPath.substr(pos + 1);
+        return L"运行 " + base;
+    }
+    default:
+        return ActionTypeDisplayName(rule.actionType);
+    }
+}
+
+std::wstring GetProcessExeLowerFromHwnd(HWND hwnd) {
+    if (!hwnd) {
+        return {};
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) {
+        return {};
+    }
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return {};
+    }
+    wchar_t pathBuf[1024] = {};
+    DWORD size = static_cast<DWORD>(std::size(pathBuf));
+    std::wstring result;
+    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &size) && size > 0) {
+        std::wstring full(pathBuf, size);
+        const size_t slash = full.find_last_of(L"\\/");
+        result = ToLowerCopy((slash == std::wstring::npos) ? full : full.substr(slash + 1));
+    }
+    CloseHandle(hProc);
+    return result;
+}
+
+std::wstring GetForegroundProcessExeLower() {
+    return GetProcessExeLowerFromHwnd(GetForegroundWindow());
+}
+
+std::vector<std::wstring> EnumerateRunningUserProcesses() {
+    std::set<std::wstring> names;
+    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(&names));
+    const std::wstring selfExe = L"touchkey.exe";
+    names.erase(selfExe);
+    return std::vector<std::wstring>(names.begin(), names.end());
+}
+
+NativeShortcutKind ClassifyNativeShortcut(const HotkeySpec& hk, bool isElevated) {
+    if (hk.win && !hk.ctrl && !hk.alt && !hk.shift) {
+        if (hk.vk == 'D') {
+            return NativeShortcutKind::ToggleDesktop;
+        }
+        if (hk.vk == VK_TAB) {
+            return isElevated ? NativeShortcutKind::None : NativeShortcutKind::TaskView;
+        }
+        if (hk.vk == 'L') {
+            return NativeShortcutKind::LockScreen;
+        }
+    }
+    if (hk.win && hk.shift && !hk.ctrl && !hk.alt && hk.vk == 'S') {
+        return isElevated ? NativeShortcutKind::None : NativeShortcutKind::ScreenClip;
+    }
+    if (hk.alt && !hk.ctrl && !hk.win && hk.vk == VK_TAB) {
+        return hk.shift ? NativeShortcutKind::SwitchWindowPrev : NativeShortcutKind::SwitchWindowNext;
+    }
+    if (hk.alt && !hk.ctrl && !hk.win && !hk.shift && hk.vk == VK_F4) {
+        return NativeShortcutKind::CloseForeground;
+    }
+    return NativeShortcutKind::None;
+}
+
+bool IsWindowProcessElevated(HWND hwnd) {
+    if (!hwnd) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return false;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_ACCESS_DENIED && !IsProcessElevated()) {
+            return true;
+        }
+        return false;
+    }
+
+    bool elevated = false;
+    HANDLE hToken = nullptr;
+    if (OpenProcessToken(hProc, TOKEN_QUERY, &hToken)) {
+        TOKEN_ELEVATION elev = {};
+        DWORD retLen = 0;
+        if (GetTokenInformation(hToken, TokenElevation, &elev, sizeof(elev), &retLen)) {
+            elevated = (elev.TokenIsElevated != 0);
+        }
+        CloseHandle(hToken);
+    }
+    CloseHandle(hProc);
+    return elevated;
+}
+
+int ScoreVirtualTouchpadWindow(const VirtualTouchpadWindowInfo& info) {
+    const std::wstring topTitleLower = ToLowerCopy(info.topTitle);
+    const std::wstring childTitleLower = ToLowerCopy(info.childTitle);
+    const std::wstring topExeLower = ToLowerCopy(info.topExeLower);
+    const std::wstring childExeLower = ToLowerCopy(info.childExeLower);
+
+    if (info.topClass == L"ApplicationFrameWindow") {
+        if (ContainsVirtualTouchpadKeyword(topTitleLower)) {
+            return 4;
+        }
+        if (info.childClass == L"Windows.UI.Core.CoreWindow" && childExeLower == L"shellexperiencehost.exe") {
+            if (ContainsTouchpadKeyword(topTitleLower) || ContainsTouchpadKeyword(childTitleLower)) {
+                return 4;
+            }
+            if (info.topIsTopMost) {
+                return 3;
+            }
+            return 2;
+        }
+        if (ContainsTouchpadKeyword(topTitleLower) &&
+            (childExeLower == L"textinputhost.exe" || childExeLower == L"shellexperiencehost.exe")) {
+            return 3;
+        }
+        return 0;
+    }
+
+    if ((topExeLower == L"shellexperiencehost.exe" || topExeLower == L"textinputhost.exe") &&
+        ContainsVirtualTouchpadKeyword(topTitleLower)) {
+        return 1;
+    }
+    return 0;
+}
+
+void SetCheatSheetToggleHandler(CheatSheetToggleFn fn) {
+    g_cheatSheetToggleFn = fn;
+}
+
+bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstring& outError) {
+    outError.clear();
+    if (!IsProcessElevated() && foregroundHwnd && IsWindowProcessElevated(foregroundHwnd)) {
+        outError = L"目标窗口为管理员权限，请点击“以管理员重启”";
+        return false;
+    }
+
+    std::vector<uint16_t> mods;
+    if (hk.ctrl) mods.push_back(VK_LCONTROL);
+    if (hk.alt) mods.push_back(VK_LMENU);
+    if (hk.shift) mods.push_back(VK_LSHIFT);
+    if (hk.win) mods.push_back(VK_LWIN);
+
+    std::vector<INPUT> batch;
+    batch.reserve(mods.size() * 2 + (hk.vk != 0 ? 2 : 0));
+    for (uint16_t m : mods) {
+        batch.push_back(MakeKeyInput(m, false));
+    }
+    if (hk.vk != 0) {
+        batch.push_back(MakeKeyInput(hk.vk, false));
+        batch.push_back(MakeKeyInput(hk.vk, true));
+    }
+    for (auto it = mods.rbegin(); it != mods.rend(); ++it) {
+        batch.push_back(MakeKeyInput(*it, true));
+    }
+
+    if (batch.empty()) {
+        return false;
+    }
+    const UINT sent = SendInput(static_cast<UINT>(batch.size()), batch.data(), sizeof(INPUT));
+    if (sent != batch.size()) {
+        outError = L"SendInput 未能完整发送按键 (err=" + std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    return true;
+}
+
+bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError) {
+    outError.clear();
+    switch (rule.actionType) {
+    case ActionType::Hotkey: {
+        if (!rule.hotkey.ctrl && !rule.hotkey.alt && !rule.hotkey.shift && !rule.hotkey.win && rule.hotkey.vk == 0) {
+            outError = L"快捷键为空";
+            return false;
+        }
+        const bool elevated = IsProcessElevated();
+        const NativeShortcutKind nativeKind = ClassifyNativeShortcut(rule.hotkey, elevated);
+        if (nativeKind != NativeShortcutKind::None) {
+            LogLine(L"动作通道 [NativeShell] " + FormatHotkeyText(rule.hotkey) +
+                    L" (elevated=" + std::wstring(elevated ? L"true" : L"false") + L")");
+            return ExecuteNativeShortcut(nativeKind, foregroundHwnd, outError);
+        }
+        if (!elevated && foregroundHwnd && IsWindowProcessElevated(foregroundHwnd)) {
+            outError = L"目标窗口为管理员权限，请点击“以管理员重启”";
+            return false;
+        }
+        LogLine(L"动作通道 [SendInput] " + FormatHotkeyText(rule.hotkey) +
+                L" (elevated=" + std::wstring(elevated ? L"true" : L"false") + L")");
+        const HotkeySpec copy = rule.hotkey;
+        std::thread([copy]() { SendHotkeyWorker(copy); }).detach();
+        return true;
+    }
+    case ActionType::CloseWindow: {
+        if (!foregroundHwnd || !IsWindow(foregroundHwnd)) {
+            outError = L"未找到前台窗口";
+            return false;
+        }
+        return PostMessageW(foregroundHwnd, WM_CLOSE, 0, 0) != FALSE;
+    }
+    case ActionType::MinimizeWindow: {
+        if (!foregroundHwnd || !IsWindow(foregroundHwnd)) {
+            outError = L"未找到前台窗口";
+            return false;
+        }
+        ShowWindowAsync(foregroundHwnd, SW_MINIMIZE);
+        return true;
+    }
+    case ActionType::ToggleMaximize: {
+        if (!foregroundHwnd || !IsWindow(foregroundHwnd)) {
+            outError = L"未找到前台窗口";
+            return false;
+        }
+        ShowWindowAsync(foregroundHwnd, IsZoomed(foregroundHwnd) ? SW_RESTORE : SW_MAXIMIZE);
+        return true;
+    }
+    case ActionType::ToggleTouchKeyboard:
+        return ToggleTouchKeyboardImpl(outError);
+    case ActionType::ToggleVirtualTouchpad:
+        return ToggleVirtualTouchpadImpl(outError);
+    case ActionType::RunCommand: {
+        if (rule.commandPath.empty()) {
+            outError = L"未指定程序路径";
+            return false;
+        }
+        SHELLEXECUTEINFOW sei = {};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOASYNC;
+        sei.lpVerb = L"open";
+        sei.lpFile = rule.commandPath.c_str();
+        sei.lpParameters = rule.commandArgs.empty() ? nullptr : rule.commandArgs.c_str();
+        sei.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&sei)) {
+            outError = L"启动程序失败，错误码: " + std::to_wstring(GetLastError());
+            return false;
+        }
+        return true;
+    }
+    case ActionType::ToggleCheatSheet: {
+        if (!g_cheatSheetToggleFn) {
+            outError = L"悬浮窗模块未初始化";
+            return false;
+        }
+        g_cheatSheetToggleFn();
+        return true;
+    }
+    }
+    outError = L"未知动作类型";
+    return false;
+}
+
+} // namespace touchkey

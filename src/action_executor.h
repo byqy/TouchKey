@@ -1,0 +1,63 @@
+#pragma once
+
+#include "gesture_recognizer.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
+#include <string>
+#include <vector>
+
+namespace touchkey {
+
+struct VirtualKeyOption {
+    uint16_t vk;
+    const wchar_t* label;
+};
+
+const std::vector<VirtualKeyOption>& GetVirtualKeyCatalog();
+std::wstring VirtualKeyDisplayName(uint16_t vk);
+std::wstring FormatHotkeyText(const HotkeySpec& hk);
+std::wstring ActionTypeDisplayName(ActionType actionType);
+std::wstring RuleActionDisplayText(const GestureRule& rule);
+
+std::wstring GetProcessExeLowerFromHwnd(HWND hwnd);
+std::wstring GetForegroundProcessExeLower();
+std::vector<std::wstring> EnumerateRunningUserProcesses();
+
+enum class NativeShortcutKind {
+    None = 0,
+    ToggleDesktop,
+    TaskView,
+    ScreenClip,
+    LockScreen,
+    SwitchWindowNext,
+    SwitchWindowPrev,
+    CloseForeground
+};
+
+NativeShortcutKind ClassifyNativeShortcut(const HotkeySpec& hk, bool isElevated = false);
+bool IsWindowProcessElevated(HWND hwnd);
+
+struct VirtualTouchpadWindowInfo {
+    std::wstring topClass;
+    std::wstring topTitle;
+    std::wstring topExeLower;
+    bool topIsTopMost = false;
+    std::wstring childClass;
+    std::wstring childTitle;
+    std::wstring childExeLower;
+};
+
+// Returns match priority (> 0 means Virtual Touchpad candidate; higher = stronger match; 0 = not a match).
+int ScoreVirtualTouchpadWindow(const VirtualTouchpadWindowInfo& info);
+
+using CheatSheetToggleFn = void(*)();
+void SetCheatSheetToggleHandler(CheatSheetToggleFn fn);
+
+bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstring& outError);
+bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError);
+
+} // namespace touchkey
