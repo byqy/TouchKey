@@ -1314,7 +1314,7 @@ void TestNewShapesAndFullCrossConfusion() {
     }
     Check(straightRejected, "Straight swipes reject ChevronRight, ChevronLeft, Caret, and ShapeM");
 
-    // 5. ChevronRight (>) and ChevronLeft (<) never engage ContinuousArrowController.
+    // 5. ChevronRight (>), ChevronLeft (<), and Caret (^) never engage ContinuousArrowController.
     {
         bool engaged = false;
         const auto cr = TransformStroke(GetBuiltinShapeRaw(BuiltinShapeType::ChevronRight, false), 0.24f, 0.0f, 0.6f, 0.5f);
@@ -1327,7 +1327,48 @@ void TestNewShapesAndFullCrossConfusion() {
         for (size_t i = 0; i < cl.size(); ++i) {
             if (ctl2.OnPoint(cl[i], 100 + static_cast<uint64_t>(i) * 14).engaged) engaged = true;
         }
-        Check(!engaged, "ChevronRight and ChevronLeft never engage continuous arrow mode");
+        const auto caret = TransformStroke(GetBuiltinShapeRaw(BuiltinShapeType::Caret, false), 0.26f, 0.0f, 0.6f, 0.5f);
+        ContinuousArrowController ctl3;
+        for (size_t i = 0; i < caret.size(); ++i) {
+            if (ctl3.OnPoint(caret[i], 100 + static_cast<uint64_t>(i) * 14).engaged) engaged = true;
+        }
+        Check(!engaged, "ChevronRight, ChevronLeft, and Caret never engage continuous arrow mode");
+    }
+
+    // 6. Display name for Caret is "画 ^", and wide/handwritten '^' beats Direction Right/Up on Green channel.
+    {
+        Check(BuiltinShapeDisplayName(BuiltinShapeType::Caret, false) == L"画 ^",
+              "Caret display name is '画 ^'");
+
+        AppConfig cfg;
+        const auto& catalog = GetCommonPresetCatalog();
+        std::vector<size_t> allIdx(catalog.size());
+        for (size_t i = 0; i < catalog.size(); ++i) allIdx[i] = i;
+        size_t skipped = 0;
+        AddSelectedPresets(cfg, allIdx, skipped);
+
+        // Wide/flat handwritten '^' (height = 0.40 * width) that previously triggered Direction::Right!
+        const std::vector<Point2D> flatCaret = {
+            {0.40f, 0.55f}, {0.46f, 0.49f}, {0.52f, 0.43f}, {0.58f, 0.49f}, {0.64f, 0.55f}
+        };
+        CompletedStroke cs;
+        cs.fingerCount = 1;
+        cs.triggerChannel = TriggerChannel::Green;
+        cs.points = flatCaret;
+        const auto resFlat = EvaluateCompletedStroke(cs, L"notepad.exe", cfg.rules, 0.72f);
+
+        // Standard handwritten '^'
+        cs.points = TransformStroke(GetBuiltinShapeRaw(BuiltinShapeType::Caret, false), 0.28f, -6.0f, 0.6f, 0.5f, 0.003f);
+        const auto resStd = EvaluateCompletedStroke(cs, L"notepad.exe", cfg.rules, 0.72f);
+
+        const bool flatOk = resFlat.matched && resFlat.ruleIndex >= 0 &&
+                            cfg.rules[static_cast<size_t>(resFlat.ruleIndex)].kind == GestureKind::BuiltinShape &&
+                            cfg.rules[static_cast<size_t>(resFlat.ruleIndex)].builtinShape == BuiltinShapeType::Caret;
+        const bool stdOk = resStd.matched && resStd.ruleIndex >= 0 &&
+                           cfg.rules[static_cast<size_t>(resStd.ruleIndex)].kind == GestureKind::BuiltinShape &&
+                           cfg.rules[static_cast<size_t>(resStd.ruleIndex)].builtinShape == BuiltinShapeType::Caret;
+        Check(flatOk && stdOk, "Wide and standard handwritten '^' match Caret instead of Direction swipe",
+              "flat=" + std::to_string(resFlat.score) + " std=" + std::to_string(resStd.score));
     }
 }
 

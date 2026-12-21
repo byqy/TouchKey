@@ -16,6 +16,10 @@ namespace touchkey {
 struct TriggerBarCallbacks {
     void (*onLayoutChanged)(bool collapsed, float xRatio, float yRatio) = nullptr;
     void (*onRequestQuickMenu)(int screenX, int screenY) = nullptr;
+    void (*onChannelHoldStart)(TriggerChannel ch, float originScreenX) = nullptr;
+    void (*onChannelHoldMove)(float dxPx) = nullptr;
+    void (*onChannelHoldEnd)() = nullptr;
+    void (*onChannelDrawFrame)(const TouchFrame& frame) = nullptr;
 };
 
 bool InitTriggerBar(HINSTANCE hInstance, HWND hostHwnd, const TriggerBarCallbacks& cb);
@@ -23,8 +27,9 @@ void ApplyTriggerBarConfig(const AppConfig& cfg);
 void DestroyTriggerBar();
 
 bool IsTriggerBarHubInteracting();
-
-TriggerChannel HitTestTriggerBarColorButton(float normX, float normY, float screenAspect);
+void EnsureTriggerBarTopmost();
+bool IsTriggerBarColorHoldAlive();
+void CancelTriggerBarColorHold();
 
 void SetTriggerBarActiveChannel(TriggerChannel ch,
                                 const AppConfig& cfg,

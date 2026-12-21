@@ -47,10 +47,14 @@ HICON g_iconOn = nullptr;
 HICON g_iconOff = nullptr;
 std::wstring g_lastCheatSheetFg;
 UINT g_fgPollTick = 0;
+UINT g_zOrderPollTick = 0;
 UINT g_msgTaskbarCreated = 0;
 uint64_t g_lastTriggeredRuleId = 0;
 uint64_t g_lastTriggeredTickMs = 0;
 constexpr uint64_t kRuleCooldownMs = 350;
+bool g_hasContinuousToast = false;
+DirectionType g_lastContinuousToastDir = DirectionType::Right;
+uint64_t g_lastContinuousToastMs = 0;
 
 std::wstring BuildTrayTip(const AppContext& ctx) {
     return ctx.config.enabled ? L"TouchKey · 触屏手势（运行中）" : L"TouchKey · 触屏手势（已暂停）";
@@ -107,14 +111,145 @@ void ReleaseActiveTriggerChannel() {
     if (g_ctx.hostHwnd) {
         KillTimer(g_ctx.hostHwnd, kArrowRepeatTimerId);
     }
+    CancelTriggerBarColorHold();
     g_ctx.arrowController.Reset();
     g_ctx.arrowModeSuppressesRelease = false;
+    g_hasContinuousToast = false;
     g_ctx.holdHintVisible = false;
     if (g_ctx.activeChannel != TriggerChannel::None) {
         g_ctx.activeChannel = TriggerChannel::None;
         g_ctx.activeHoldContactId = 0;
         g_ctx.channelTracker.Reset();
         SetTriggerBarActiveChannel(TriggerChannel::None, g_ctx.config, L"", false);
+    }
+}
+
+void DispatchContinuousArrowStep(AppContext* ctx,
+                                 TriggerChannel ch,
+                                 int fingerCount,
+                                 DirectionType dir,
+                                 HWND fgHwnd,
+                                 const std::wstring& fgExe);
+void ProcessCompletedStroke(AppContext* ctx, const CompletedStroke& stroke,
+                            HWND overrideFgHwnd, const std::wstring& overrideFgExe);
+
+void OnTriggerBarChannelHoldStart(TriggerChannel ch, float originScreenX) {
+    if (g_ctx.globalRulesPausedByEditor ||
+        !g_ctx.config.enabled ||
+        !g_ctx.config.triggerBarVisible ||
+        g_ctx.config.triggerBarCollapsed) {
+        CancelTriggerBarColorHold();
+        return;
+    }
+
+    g_ctx.activeChannel = ch;
+    g_ctx.activeHoldContactId = 0;
+    g_ctx.holdOriginPxX = originScreenX;
+    g_ctx.holdHintVisible = false;
+    g_ctx.lastChannelFrameMs = GetTickCount64();
+    g_ctx.arrowController.Reset();
+    g_ctx.arrowModeSuppressesRelease = false;
+    g_hasContinuousToast = false;
+
+    HWND fg = GetForegroundWindow();
+    DWORD fgPid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fgPid);
+    if (fg && fgPid != GetCurrentProcessId()) {
+        g_ctx.lastRealFgHwnd = fg;
+        g_ctx.lastRealFgExe = GetProcessExeLowerFromHwnd(fg);
+    }
+
+    g_ctx.tracker.Reset();
+    g_ctx.channelTracker.Reset();
+    SetTriggerBarActiveChannel(ch, g_ctx.config, g_ctx.lastRealFgExe, false);
+    if (g_ctx.hostHwnd) {
+        SetTimer(g_ctx.hostHwnd, kArrowRepeatTimerId, 40, nullptr);
+    }
+}
+
+void OnTriggerBarChannelHoldMove(float dxPx) {
+    if (g_ctx.activeChannel == TriggerChannel::None) {
+        return;
+    }
+    SetTriggerBarJoystickOffset(dxPx);
+
+    const UINT dpi = GetDpiForSystem();
+    const float showPx = static_cast<float>(MulDiv(18, static_cast<int>(dpi), 96));
+    const float hidePx = static_cast<float>(MulDiv(8, static_cast<int>(dpi), 96));
+    const bool nextHint = UpdateJoystickHintState(g_ctx.holdHintVisible, dxPx, showPx, hidePx);
+    if (nextHint != g_ctx.holdHintVisible) {
+        g_ctx.holdHintVisible = nextHint;
+        SetTriggerBarChannelHintVisible(nextHint, g_ctx.config, g_ctx.lastRealFgExe);
+    }
+}
+
+void OnTriggerBarChannelDrawFrame(const TouchFrame& drawingFrame) {
+    if (g_ctx.activeChannel == TriggerChannel::None) {
+        return;
+    }
+    const uint64_t nowMs = drawingFrame.timestampMs;
+    g_ctx.lastChannelFrameMs = nowMs;
+
+    if (drawingFrame.contacts.size() >= 2 && !g_ctx.arrowModeSuppressesRelease) {
+        g_ctx.arrowController.Reset();
+    }
+
+    CompletedStroke completed;
+    const bool finished = g_ctx.channelTracker.PushFrame(drawingFrame, completed);
+    UpdateTriggerBarLiveTrail(g_ctx.channelTracker.LiveCentroidStroke(), drawingFrame.aspectRatio);
+
+    if (!finished &&
+        g_ctx.channelTracker.IsActive() &&
+        g_ctx.channelTracker.PeakFingerCount() == 1 &&
+        !g_ctx.channelTracker.LiveCentroidStroke().empty() &&
+        HasAnyArrowDirectionRule(g_ctx.config.rules, g_ctx.activeChannel, 1, g_ctx.lastRealFgExe)) {
+        const ContinuousArrowEvent ev = g_ctx.arrowController.OnPoint(
+            g_ctx.channelTracker.LiveCentroidStroke().back(), nowMs);
+        if (ev.engaged) {
+            g_ctx.arrowModeSuppressesRelease = true;
+        }
+        if (ev.fireNow) {
+            DispatchContinuousArrowStep(&g_ctx, g_ctx.activeChannel, 1,
+                                        ev.direction, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
+        }
+    }
+
+    if (finished) {
+        const bool wasArrowMode = g_ctx.arrowModeSuppressesRelease;
+        g_ctx.arrowController.Reset();
+        g_ctx.arrowModeSuppressesRelease = false;
+        g_hasContinuousToast = false;
+        ClearTriggerBarLiveTrail();
+        if (!wasArrowMode) {
+            completed.triggerChannel = g_ctx.activeChannel;
+            ProcessCompletedStroke(&g_ctx, completed, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
+        }
+    }
+}
+
+void OnTriggerBarChannelHoldEnd() {
+    if (g_ctx.activeChannel == TriggerChannel::None) {
+        return;
+    }
+    if (g_ctx.hostHwnd) {
+        KillTimer(g_ctx.hostHwnd, kArrowRepeatTimerId);
+    }
+    CompletedStroke completed;
+    const TriggerChannel releasedCh = g_ctx.activeChannel;
+    const HWND savedHwnd = g_ctx.lastRealFgHwnd;
+    const std::wstring savedExe = g_ctx.lastRealFgExe;
+    const bool wasArrowMode = g_ctx.arrowModeSuppressesRelease;
+    g_ctx.arrowController.Reset();
+    g_ctx.arrowModeSuppressesRelease = false;
+    g_hasContinuousToast = false;
+    g_ctx.holdHintVisible = false;
+    const bool finished = g_ctx.channelTracker.ForceFinish(GetTickCount64(), completed);
+    g_ctx.activeChannel = TriggerChannel::None;
+    g_ctx.activeHoldContactId = 0;
+    SetTriggerBarActiveChannel(TriggerChannel::None, g_ctx.config, L"", false);
+    if (finished && !wasArrowMode) {
+        completed.triggerChannel = releasedCh;
+        ProcessCompletedStroke(&g_ctx, completed, savedHwnd, savedExe);
     }
 }
 
@@ -131,12 +266,32 @@ void DispatchContinuousArrowStep(AppContext* ctx,
     }
     const auto& rule = ctx->config.rules[static_cast<size_t>(idx)];
     std::wstring err;
+    const uint64_t nowMs = GetTickCount64();
     if (ExecuteHotkeyImmediate(rule.hotkey, fgHwnd, err)) {
         ctx->lastMatched = true;
         ctx->lastDiagnosticText = L"持续滑动: " + RuleActionDisplayText(rule);
+        if (ctx->config.toastEnabled) {
+            const bool shouldShow = !g_hasContinuousToast ||
+                                    dir != g_lastContinuousToastDir ||
+                                    (nowMs >= g_lastContinuousToastMs && (nowMs - g_lastContinuousToastMs) >= 450);
+            if (shouldShow) {
+                const std::wstring toastText = rule.name + L"  →  " + RuleActionDisplayText(rule);
+                ShowToastMessage(toastText, true, 750);
+                g_hasContinuousToast = true;
+                g_lastContinuousToastDir = dir;
+                g_lastContinuousToastMs = nowMs;
+            }
+        }
     } else if (!err.empty()) {
         ctx->lastMatched = false;
         ctx->lastDiagnosticText = L"执行失败: " + err;
+        if (ctx->config.toastEnabled &&
+            (!g_hasContinuousToast || (nowMs >= g_lastContinuousToastMs && (nowMs - g_lastContinuousToastMs) >= 1000))) {
+            ShowToastMessage(L"执行失败: " + err, false, 1400);
+            g_hasContinuousToast = true;
+            g_lastContinuousToastDir = dir;
+            g_lastContinuousToastMs = nowMs;
+        }
     }
     RefreshDiagnosticCanvas(ctx);
 }
@@ -265,133 +420,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         std::vector<TouchFrame> frames;
         if (g_ctx.hidParser.HandleRawInput(lParam, nowMs, frames)) {
             for (const auto& frame : frames) {
-                if (IsTriggerBarHubInteracting()) {
-                    continue;
-                }
-
-                // Try locking onto a held color button on the floating trigger bar.
-                if (g_ctx.activeChannel == TriggerChannel::None &&
-                    !g_ctx.globalRulesPausedByEditor &&
-                    g_ctx.config.enabled &&
-                    g_ctx.config.triggerBarVisible &&
-                    !g_ctx.config.triggerBarCollapsed &&
-                    (!g_ctx.tracker.IsActive() || frame.contacts.size() == 1)) {
-                    for (const auto& c : frame.contacts) {
-                        const TriggerChannel hit = HitTestTriggerBarColorButton(c.x, c.y, frame.aspectRatio);
-                        if (hit != TriggerChannel::None) {
-                            const float aspect = (frame.aspectRatio > 0.1f) ? frame.aspectRatio : 1.0f;
-                            const float screenW = static_cast<float>(std::max(1, GetSystemMetrics(SM_CXSCREEN)));
-                            g_ctx.activeChannel = hit;
-                            g_ctx.activeHoldContactId = c.id;
-                            g_ctx.holdOriginPxX = (c.x / aspect) * screenW;
-                            g_ctx.holdHintVisible = false;
-                            g_ctx.lastChannelFrameMs = nowMs;
-                            g_ctx.arrowController.Reset();
-                            g_ctx.arrowModeSuppressesRelease = false;
-
-                            HWND fg = GetForegroundWindow();
-                            DWORD fgPid = 0;
-                            if (fg) GetWindowThreadProcessId(fg, &fgPid);
-                            if (fg && fgPid != GetCurrentProcessId()) {
-                                g_ctx.lastRealFgHwnd = fg;
-                                g_ctx.lastRealFgExe = GetProcessExeLowerFromHwnd(fg);
-                            }
-
-                            g_ctx.tracker.Reset();
-                            g_ctx.channelTracker.Reset();
-                            SetTriggerBarActiveChannel(hit, g_ctx.config, g_ctx.lastRealFgExe, false);
-                            SetTimer(hwnd, kArrowRepeatTimerId, 40, nullptr);
-                            break;
-                        }
-                    }
-                }
-
-                // Held color channel mode: joystick-push peeks hint; strip hold finger, track drawing hand.
-                if (g_ctx.activeChannel != TriggerChannel::None) {
-                    g_ctx.lastChannelFrameMs = nowMs;
-                    bool holdStillPresent = false;
-                    TouchContact holdContact = {};
-                    TouchFrame drawingFrame;
-                    drawingFrame.timestampMs = frame.timestampMs;
-                    drawingFrame.aspectRatio = frame.aspectRatio;
-                    for (const auto& c : frame.contacts) {
-                        if (c.id == g_ctx.activeHoldContactId) {
-                            holdStillPresent = true;
-                            holdContact = c;
-                        } else {
-                            drawingFrame.contacts.push_back(c);
-                        }
-                    }
-
-                    if (holdStillPresent) {
-                        const float aspect = (frame.aspectRatio > 0.1f) ? frame.aspectRatio : 1.0f;
-                        const float screenW = static_cast<float>(std::max(1, GetSystemMetrics(SM_CXSCREEN)));
-                        const float curHoldPxX = (holdContact.x / aspect) * screenW;
-                        const float dxPx = curHoldPxX - g_ctx.holdOriginPxX;
-                        SetTriggerBarJoystickOffset(dxPx);
-
-                        const UINT dpi = GetDpiForSystem();
-                        const float showPx = static_cast<float>(MulDiv(18, static_cast<int>(dpi), 96));
-                        const float hidePx = static_cast<float>(MulDiv(8, static_cast<int>(dpi), 96));
-                        const bool nextHint = UpdateJoystickHintState(g_ctx.holdHintVisible, dxPx, showPx, hidePx);
-                        if (nextHint != g_ctx.holdHintVisible) {
-                            g_ctx.holdHintVisible = nextHint;
-                            SetTriggerBarChannelHintVisible(nextHint, g_ctx.config, g_ctx.lastRealFgExe);
-                        }
-
-                        if (drawingFrame.contacts.size() >= 2 && !g_ctx.arrowModeSuppressesRelease) {
-                            g_ctx.arrowController.Reset();
-                        }
-
-                        CompletedStroke completed;
-                        const bool finished = g_ctx.channelTracker.PushFrame(drawingFrame, completed);
-                        UpdateTriggerBarLiveTrail(g_ctx.channelTracker.LiveCentroidStroke(), frame.aspectRatio);
-
-                        if (!finished &&
-                            g_ctx.channelTracker.IsActive() &&
-                            g_ctx.channelTracker.PeakFingerCount() == 1 &&
-                            !g_ctx.channelTracker.LiveCentroidStroke().empty() &&
-                            HasAnyArrowDirectionRule(g_ctx.config.rules, g_ctx.activeChannel, 1, g_ctx.lastRealFgExe)) {
-                            const ContinuousArrowEvent ev = g_ctx.arrowController.OnPoint(
-                                g_ctx.channelTracker.LiveCentroidStroke().back(), nowMs);
-                            if (ev.engaged) {
-                                g_ctx.arrowModeSuppressesRelease = true;
-                            }
-                            if (ev.fireNow) {
-                                DispatchContinuousArrowStep(&g_ctx, g_ctx.activeChannel, 1,
-                                                            ev.direction, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
-                            }
-                        }
-
-                        if (finished) {
-                            const bool wasArrowMode = g_ctx.arrowModeSuppressesRelease;
-                            g_ctx.arrowController.Reset();
-                            g_ctx.arrowModeSuppressesRelease = false;
-                            ClearTriggerBarLiveTrail();
-                            if (!wasArrowMode) {
-                                completed.triggerChannel = g_ctx.activeChannel;
-                                ProcessCompletedStroke(&g_ctx, completed, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
-                            }
-                        }
-                    } else {
-                        KillTimer(hwnd, kArrowRepeatTimerId);
-                        CompletedStroke completed;
-                        const TriggerChannel releasedCh = g_ctx.activeChannel;
-                        const HWND savedHwnd = g_ctx.lastRealFgHwnd;
-                        const std::wstring savedExe = g_ctx.lastRealFgExe;
-                        const bool wasArrowMode = g_ctx.arrowModeSuppressesRelease;
-                        g_ctx.arrowController.Reset();
-                        g_ctx.arrowModeSuppressesRelease = false;
-                        g_ctx.holdHintVisible = false;
-                        const bool finished = g_ctx.channelTracker.ForceFinish(nowMs, completed);
-                        g_ctx.activeChannel = TriggerChannel::None;
-                        g_ctx.activeHoldContactId = 0;
-                        SetTriggerBarActiveChannel(TriggerChannel::None, g_ctx.config, L"", false);
-                        if (finished && !wasArrowMode) {
-                            completed.triggerChannel = releasedCh;
-                            ProcessCompletedStroke(&g_ctx, completed, savedHwnd, savedExe);
-                        }
-                    }
+                if (IsTriggerBarHubInteracting() || g_ctx.activeChannel != TriggerChannel::None) {
                     continue;
                 }
 
@@ -438,11 +467,13 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         if (wParam == kWatchdogTimerId) {
             const uint64_t nowMs = GetTickCount64();
-            if (g_ctx.activeChannel != TriggerChannel::None &&
-                nowMs >= g_ctx.lastChannelFrameMs &&
-                (nowMs - g_ctx.lastChannelFrameMs) > 2500) {
-                ReleaseActiveTriggerChannel();
-                LogLine(L"悬浮条通道按住超时（2.5s），已自动释放");
+            if (g_ctx.activeChannel != TriggerChannel::None && !IsTriggerBarColorHoldAlive()) {
+                CancelTriggerBarColorHold();
+                OnTriggerBarChannelHoldEnd();
+                LogLine(L"悬浮条通道触点已释放（看门狗兜底）");
+            }
+            if ((++g_zOrderPollTick % 4) == 0) {
+                EnsureTriggerBarTopmost();
             }
             CompletedStroke completed;
             if (g_ctx.tracker.OnTimeout(nowMs, completed)) {
@@ -460,6 +491,9 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         }
         return 0;
     }
+    case WM_DISPLAYCHANGE:
+        EnsureTriggerBarTopmost();
+        return 0;
     case WM_TK_TRAY: {
         const UINT evt = LOWORD(lParam);
         if (evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK) {
@@ -698,6 +732,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     TriggerBarCallbacks tbCb;
     tbCb.onLayoutChanged = OnTriggerBarLayoutChanged;
     tbCb.onRequestQuickMenu = ShowHubQuickMenu;
+    tbCb.onChannelHoldStart = OnTriggerBarChannelHoldStart;
+    tbCb.onChannelHoldMove = OnTriggerBarChannelHoldMove;
+    tbCb.onChannelHoldEnd = OnTriggerBarChannelHoldEnd;
+    tbCb.onChannelDrawFrame = OnTriggerBarChannelDrawFrame;
     InitTriggerBar(hInstance, hostHwnd, tbCb);
     ApplyTriggerBarConfig(g_ctx.config);
     SetCheatSheetToggleHandler([]() {

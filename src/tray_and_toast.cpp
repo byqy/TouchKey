@@ -252,6 +252,7 @@ void ShowToastMessage(const std::wstring& text, bool isSuccess, UINT durationMs)
 
     UpdateLayeredWindow(g_toastHwnd, screenDc, &dstPos, &wndSize, memDc, &srcPos, 0, &bf, ULW_ALPHA);
     ShowWindow(g_toastHwnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(g_toastHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetTimer(g_toastHwnd, kToastTimerId, durationMs, nullptr);
 
     SelectObject(memDc, oldBmp);

@@ -533,9 +533,10 @@ const std::vector<std::vector<Point2D>>& GetBuiltinShapeVariants(BuiltinShapeTyp
             NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::ChevronLeft))
         };
 
-        // Caret (∧): 2 variants (standard + narrower)
+        // Caret (^): 3 variants (standard + medium-wide handwritten + narrower)
         all[static_cast<size_t>(BuiltinShapeType::Caret)] = {
             NormalizeTemplate(GetBuiltinShapeRaw(BuiltinShapeType::Caret)),
+            NormalizeTemplate({{0.0f, 0.58f}, {0.50f, 0.0f}, {1.0f, 0.58f}}),
             NormalizeTemplate({{0.0f, 1.0f}, {0.38f, 0.0f}, {0.76f, 1.0f}})
         };
 
@@ -655,6 +656,22 @@ bool ClassifyDirection(const std::vector<Point2D>& stroke,
         return false;
     }
 
+    // Reject peaked/arched 2D shapes (such as flat handwritten '^' or 'V') whose midpoint bends far off the chord.
+    const float ux = dx / outNetDist;
+    const float uy = dy / outNetDist;
+    float maxPerpDist = 0.0f;
+    for (const auto& p : stroke) {
+        const float vx = p.x - stroke.front().x;
+        const float vy = p.y - stroke.front().y;
+        const float perp = std::fabs(vx * uy - vy * ux);
+        if (perp > maxPerpDist) {
+            maxPerpDist = perp;
+        }
+    }
+    if ((maxPerpDist / outNetDist) > 0.22f) {
+        return false;
+    }
+
     const float adx = std::fabs(dx);
     const float ady = std::fabs(dy);
     if (adx >= 2.0f * ady) {
@@ -711,7 +728,7 @@ std::wstring BuiltinShapeDisplayName(BuiltinShapeType shape, bool reversed) {
     case BuiltinShapeType::ShapeW: return std::wstring(prefix) + L"W";
     case BuiltinShapeType::ChevronRight: return L"画 右尖角(>)";
     case BuiltinShapeType::ChevronLeft: return L"画 左尖角(<)";
-    case BuiltinShapeType::Caret: return L"画 倒V(∧)";
+    case BuiltinShapeType::Caret: return L"画 ^";
     case BuiltinShapeType::ShapeM: return std::wstring(prefix) + L"M";
     }
     return L"未知图形";
@@ -970,8 +987,9 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
                     score = std::clamp(straightness, 0.0f, 1.0f);
                 }
             } else if (rule.kind == GestureKind::BuiltinShape) {
-                // Very straight strokes (straightness >= 0.85) should not steal direction intent.
-                if (!candidateNorm.empty() && straightness < kHighStraightness) {
+                // Very straight directional swipes (straightness >= 0.85) should not steal direction intent,
+                // while peaked 2D shapes (rejected by ClassifyDirection) are always evaluated.
+                if (!candidateNorm.empty() && (!isDirection || straightness < kHighStraightness)) {
                     const auto& variants = GetBuiltinShapeVariants(rule.builtinShape, rule.reverseShape);
                     for (const auto& tpl : variants) {
                         const float vScore = MatchShapeScore(candidateNorm, tpl, true, candidateAspect);
@@ -1040,7 +1058,7 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
             const auto st = static_cast<BuiltinShapeType>(s);
             for (int revIdx = 0; revIdx < 2; ++revIdx) {
                 const bool rev = (revIdx == 1);
-                if (rev && st == BuiltinShapeType::ShapeO) {
+                if (rev && !IsBuiltinShapeReversible(st)) {
                     continue;
                 }
                 float sc = 0.0f;

@@ -53,6 +53,9 @@ int g_barTop = 0;
 int g_barW = 56;
 int g_barH = 224;
 UINT g_dpi = 96;
+int g_lastScreenW = 0;
+int g_lastScreenH = 0;
+UINT g_lastDpi = 96;
 
 // Hub button interaction state (shared between WM_POINTER and WM_LBUTTON)
 bool g_hubDown = false;
@@ -63,6 +66,13 @@ UINT32 g_hubPointerId = 0;
 POINT g_hubDownScreenPt = {};
 int g_hubDragOffsetX = 0;
 int g_hubDragOffsetY = 0;
+
+// Color channel hold & drawing hand state (native WM_POINTER + desktop mouse fallback)
+bool g_colorHoldActive = false;
+bool g_colorHoldUsingPointer = false;
+UINT32 g_colorHoldPointerId = 0;
+int g_colorHoldOriginX = 0;
+std::vector<TouchContact> g_pointerDrawContacts;
 
 // Live trail overlay state
 std::vector<POINT> g_trailPts;
@@ -159,6 +169,9 @@ void ComputeBarRectFromLayout() {
     g_dpi = GetDpiForSystem();
     const int sw = ScreenW();
     const int sh = ScreenH();
+    g_lastScreenW = sw;
+    g_lastScreenH = sh;
+    g_lastDpi = g_dpi;
 
     if (g_collapsed) {
         g_barW = S(48);
@@ -184,6 +197,130 @@ bool PointInHubButton(int screenX, int screenY) {
     const int dx = screenX - hx;
     const int dy = screenY - hy;
     return (dx * dx + dy * dy) <= (r * r);
+}
+
+TriggerChannel PointToColorChannel(int screenX, int screenY) {
+    if (!g_barHwnd || !g_visible || g_collapsed) {
+        return TriggerChannel::None;
+    }
+    RECT rc = {};
+    const int left = GetWindowRect(g_barHwnd, &rc) ? rc.left : g_barLeft;
+    const int top = GetWindowRect(g_barHwnd, &rc) ? rc.top : g_barTop;
+    const int hitR = GetButtonRadiusPx() + S(8);
+    const int hitR2 = hitR * hitR;
+
+    const TriggerChannel channels[3] = {
+        TriggerChannel::Green,
+        TriggerChannel::Yellow,
+        TriggerChannel::Red
+    };
+    TriggerChannel best = TriggerChannel::None;
+    int bestD2 = hitR2;
+    for (int i = 0; i < 3; ++i) {
+        const POINT c = GetLocalSlotCenter(i + 1);
+        const int dx = screenX - (left + c.x);
+        const int dy = screenY - (top + c.y);
+        const int d2 = dx * dx + dy * dy;
+        if (d2 <= bestD2) {
+            bestD2 = d2;
+            best = channels[i];
+        }
+    }
+    return best;
+}
+
+void EmitPointerDrawFrame() {
+    if (!g_callbacks.onChannelDrawFrame) {
+        return;
+    }
+    const int sw = ScreenW();
+    const int sh = ScreenH();
+    const float aspect = static_cast<float>(sw) / static_cast<float>(sh);
+    TouchFrame frame;
+    frame.timestampMs = GetTickCount64();
+    frame.aspectRatio = aspect;
+    frame.contacts = g_pointerDrawContacts;
+    g_callbacks.onChannelDrawFrame(frame);
+}
+
+void HandleDrawPointerDownOrUpdate(UINT32 pid, int screenX, int screenY) {
+    if (!g_colorHoldActive || g_activeChannel == TriggerChannel::None) {
+        return;
+    }
+    if (g_colorHoldUsingPointer && pid == g_colorHoldPointerId) {
+        return;
+    }
+    const float sw = static_cast<float>(ScreenW());
+    const float sh = static_cast<float>(ScreenH());
+    const float aspect = sw / sh;
+    const float nx = std::clamp(static_cast<float>(screenX) / sw, 0.0f, 1.0f) * aspect;
+    const float ny = std::clamp(static_cast<float>(screenY) / sh, 0.0f, 1.0f);
+
+    bool found = false;
+    for (auto& c : g_pointerDrawContacts) {
+        if (c.id == pid) {
+            c.x = nx;
+            c.y = ny;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        g_pointerDrawContacts.push_back({pid, nx, ny});
+    }
+    EmitPointerDrawFrame();
+}
+
+void HandleDrawPointerUp(UINT32 pid) {
+    if (!g_colorHoldActive || g_activeChannel == TriggerChannel::None) {
+        return;
+    }
+    auto it = std::find_if(g_pointerDrawContacts.begin(), g_pointerDrawContacts.end(),
+                           [pid](const TouchContact& c) { return c.id == pid; });
+    if (it == g_pointerDrawContacts.end()) {
+        return;
+    }
+    g_pointerDrawContacts.erase(it);
+    EmitPointerDrawFrame();
+}
+
+void BeginColorHold(HWND hwnd, TriggerChannel ch, int screenX, bool usingPointer, UINT32 pid) {
+    g_colorHoldActive = true;
+    g_colorHoldUsingPointer = usingPointer;
+    g_colorHoldPointerId = pid;
+    g_colorHoldOriginX = screenX;
+    g_pointerDrawContacts.clear();
+    if (!usingPointer) {
+        SetCapture(hwnd);
+    }
+    if (g_callbacks.onChannelHoldStart) {
+        g_callbacks.onChannelHoldStart(ch, static_cast<float>(screenX));
+    }
+}
+
+void UpdateColorHold(int screenX) {
+    if (!g_colorHoldActive) {
+        return;
+    }
+    if (g_callbacks.onChannelHoldMove) {
+        g_callbacks.onChannelHoldMove(static_cast<float>(screenX - g_colorHoldOriginX));
+    }
+}
+
+void EndColorHold(HWND hwnd) {
+    if (!g_colorHoldActive) {
+        return;
+    }
+    if (!g_colorHoldUsingPointer && hwnd && GetCapture() == hwnd) {
+        ReleaseCapture();
+    }
+    g_colorHoldActive = false;
+    g_colorHoldUsingPointer = false;
+    g_colorHoldPointerId = 0;
+    g_pointerDrawContacts.clear();
+    if (g_callbacks.onChannelHoldEnd) {
+        g_callbacks.onChannelHoldEnd();
+    }
 }
 
 void RenderTriggerBar() {
@@ -510,12 +647,8 @@ void RenderChannelHintOverlay(TriggerChannel ch,
         }
     }
 
-    const int gap = S(28);
-    const bool openLeft = (g_barLeft + g_barW / 2) >= (sw / 2);
-    int dstX = openLeft ? (g_barLeft - gap - width) : (g_barLeft + g_barW + gap);
-    dstX = std::clamp(dstX, S(6), std::max(S(6), sw - width - S(6)));
-    const int barCenterY = g_barTop + g_barH / 2;
-    int dstY = std::clamp(barCenterY - height / 2, S(8), std::max(S(8), sh - height - S(8)));
+    const int dstX = std::max(S(6), (sw - width) / 2);
+    const int dstY = std::max(S(8), (sh - height) / 2);
 
     POINT dstPos = {dstX, dstY};
     POINT srcPos = {0, 0};
@@ -649,10 +782,16 @@ LRESULT CALLBACK TriggerBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         if (wParam == kHubLongPressTimerId) {
             KillTimer(hwnd, kHubLongPressTimerId);
             if (g_hubDown && !g_hubDragging && !g_hubLongPressFired) {
-                g_hubLongPressFired = true;
                 if (GetCapture() == hwnd) {
                     ReleaseCapture();
                 }
+                // Reset Hub interaction state BEFORE opening modal popup menu so TrackPopupMenu
+                // swallowing WM_POINTERUP can never leave g_hubDown stuck true.
+                g_hubDown = false;
+                g_hubDragging = false;
+                g_hubLongPressFired = false;
+                g_hubUsingPointer = false;
+                g_hubPointerId = 0;
                 RenderTriggerBar();
                 if (g_callbacks.onRequestQuickMenu) {
                     const bool openLeft = (g_barLeft + g_barW / 2) >= (ScreenW() / 2);
@@ -669,33 +808,79 @@ LRESULT CALLBACK TriggerBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         const int sx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
         const int sy = static_cast<int>(static_cast<short>(HIWORD(lParam)));
         const UINT32 pid = GET_POINTERID_WPARAM(wParam);
-        if (g_activeChannel == TriggerChannel::None && !g_hubDown && PointInHubButton(sx, sy)) {
-            HandleHubDown(hwnd, sx, sy, true, pid);
+        if (g_colorHoldActive && g_activeChannel != TriggerChannel::None) {
+            if (!g_colorHoldUsingPointer || pid != g_colorHoldPointerId) {
+                HandleDrawPointerDownOrUpdate(pid, sx, sy);
+            }
+            return 0;
+        }
+        if (g_activeChannel == TriggerChannel::None && !g_hubDown) {
+            if (PointInHubButton(sx, sy)) {
+                HandleHubDown(hwnd, sx, sy, true, pid);
+            } else if (!g_collapsed) {
+                const TriggerChannel hit = PointToColorChannel(sx, sy);
+                if (hit != TriggerChannel::None) {
+                    BeginColorHold(hwnd, hit, sx, true, pid);
+                }
+            }
         }
         return 0;
     }
     case WM_POINTERUPDATE: {
-        if (g_hubDown && g_hubUsingPointer && GET_POINTERID_WPARAM(wParam) == g_hubPointerId) {
-            const int sx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
-            const int sy = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const int sx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int sy = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+        if (g_colorHoldActive && g_colorHoldUsingPointer && pid == g_colorHoldPointerId) {
+            UpdateColorHold(sx);
+            return 0;
+        }
+        if (g_colorHoldActive && g_activeChannel != TriggerChannel::None &&
+            (!g_colorHoldUsingPointer || pid != g_colorHoldPointerId)) {
+            HandleDrawPointerDownOrUpdate(pid, sx, sy);
+            return 0;
+        }
+        if (g_hubDown && g_hubUsingPointer && pid == g_hubPointerId) {
             HandleHubMove(hwnd, sx, sy);
         }
         return 0;
     }
     case WM_POINTERUP: {
-        if (g_hubDown && g_hubUsingPointer && GET_POINTERID_WPARAM(wParam) == g_hubPointerId) {
-            const int sx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
-            const int sy = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const int sx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int sy = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+        if (g_colorHoldActive && g_colorHoldUsingPointer && pid == g_colorHoldPointerId) {
+            EndColorHold(hwnd);
+            return 0;
+        }
+        if (g_colorHoldActive && g_activeChannel != TriggerChannel::None &&
+            (!g_colorHoldUsingPointer || pid != g_colorHoldPointerId)) {
+            HandleDrawPointerUp(pid);
+            return 0;
+        }
+        if (g_hubDown && g_hubUsingPointer && pid == g_hubPointerId) {
             HandleHubUp(hwnd, sx, sy, false);
         }
         return 0;
     }
     case WM_POINTERCAPTURECHANGED: {
-        if (g_hubDown && g_hubUsingPointer && GET_POINTERID_WPARAM(wParam) == g_hubPointerId) {
+        const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+        if (g_colorHoldActive && g_colorHoldUsingPointer && pid == g_colorHoldPointerId) {
+            EndColorHold(hwnd);
+            return 0;
+        }
+        if (g_colorHoldActive && g_activeChannel != TriggerChannel::None &&
+            (!g_colorHoldUsingPointer || pid != g_colorHoldPointerId)) {
+            HandleDrawPointerUp(pid);
+            return 0;
+        }
+        if (g_hubDown && g_hubUsingPointer && pid == g_hubPointerId) {
             HandleHubUp(hwnd, g_hubDownScreenPt.x, g_hubDownScreenPt.y, true);
         }
         return 0;
     }
+    case WM_POINTERENTER:
+    case WM_POINTERLEAVE:
+        return 0;
     case WM_LBUTTONDOWN: {
         if (IsSynthesizedTouchMouse()) {
             return 0;
@@ -703,8 +888,15 @@ LRESULT CALLBACK TriggerBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
                     static_cast<int>(static_cast<short>(HIWORD(lParam)))};
         ClientToScreen(hwnd, &pt);
-        if (g_activeChannel == TriggerChannel::None && !g_hubDown && PointInHubButton(pt.x, pt.y)) {
-            HandleHubDown(hwnd, pt.x, pt.y, false, 0);
+        if (g_activeChannel == TriggerChannel::None && !g_hubDown && !g_colorHoldActive) {
+            if (PointInHubButton(pt.x, pt.y)) {
+                HandleHubDown(hwnd, pt.x, pt.y, false, 0);
+            } else if (!g_collapsed) {
+                const TriggerChannel hit = PointToColorChannel(pt.x, pt.y);
+                if (hit != TriggerChannel::None) {
+                    BeginColorHold(hwnd, hit, pt.x, false, 0);
+                }
+            }
         }
         return 0;
     }
@@ -712,16 +904,24 @@ LRESULT CALLBACK TriggerBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         if (IsSynthesizedTouchMouse()) {
             return 0;
         }
+        POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
+                    static_cast<int>(static_cast<short>(HIWORD(lParam)))};
+        ClientToScreen(hwnd, &pt);
+        if (g_colorHoldActive && !g_colorHoldUsingPointer) {
+            UpdateColorHold(pt.x);
+            return 0;
+        }
         if (g_hubDown && !g_hubUsingPointer) {
-            POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
-                        static_cast<int>(static_cast<short>(HIWORD(lParam)))};
-            ClientToScreen(hwnd, &pt);
             HandleHubMove(hwnd, pt.x, pt.y);
         }
         return 0;
     }
     case WM_LBUTTONUP: {
         if (IsSynthesizedTouchMouse()) {
+            return 0;
+        }
+        if (g_colorHoldActive && !g_colorHoldUsingPointer) {
+            EndColorHold(hwnd);
             return 0;
         }
         if (g_hubDown && !g_hubUsingPointer) {
@@ -733,6 +933,9 @@ LRESULT CALLBACK TriggerBarWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         return 0;
     }
     case WM_CANCELMODE: {
+        if (g_colorHoldActive) {
+            EndColorHold(hwnd);
+        }
         if (g_hubDown) {
             HandleHubUp(hwnd, g_hubDownScreenPt.x, g_hubDownScreenPt.y, true);
         }
@@ -760,9 +963,36 @@ LRESULT CALLBACK ColorTintWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         EndPaint(hwnd, &ps);
         return 0;
     }
-    case WM_POINTERDOWN:
-    case WM_POINTERUPDATE:
+    case WM_POINTERDOWN: {
+        const int sx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int sy = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+        HandleDrawPointerDownOrUpdate(pid, sx, sy);
+        return 0;
+    }
+    case WM_POINTERUPDATE: {
+        const int sx = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int sy = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+        if (g_colorHoldActive && g_colorHoldUsingPointer && pid == g_colorHoldPointerId) {
+            UpdateColorHold(sx);
+        } else {
+            HandleDrawPointerDownOrUpdate(pid, sx, sy);
+        }
+        return 0;
+    }
     case WM_POINTERUP:
+    case WM_POINTERCAPTURECHANGED: {
+        const UINT32 pid = GET_POINTERID_WPARAM(wParam);
+        if (g_colorHoldActive && g_colorHoldUsingPointer && pid == g_colorHoldPointerId) {
+            EndColorHold(g_barHwnd);
+        } else {
+            HandleDrawPointerUp(pid);
+        }
+        return 0;
+    }
+    case WM_POINTERENTER:
+    case WM_POINTERLEAVE:
     case WM_LBUTTONDOWN:
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
@@ -913,6 +1143,7 @@ void ApplyTriggerBarConfig(const AppConfig& cfg) {
     }
 
     if (!g_visible) {
+        CancelTriggerBarColorHold();
         if (g_activeChannel != TriggerChannel::None) {
             g_activeChannel = TriggerChannel::None;
             ClearTriggerBarLiveTrail();
@@ -954,6 +1185,7 @@ void DestroyTriggerBar() {
     g_hubDown = false;
     g_hubDragging = false;
     g_hubLongPressFired = false;
+    CancelTriggerBarColorHold();
     g_hostHwnd = nullptr;
 }
 
@@ -961,36 +1193,58 @@ bool IsTriggerBarHubInteracting() {
     return g_hubDown || g_hubDragging;
 }
 
-TriggerChannel HitTestTriggerBarColorButton(float normX, float normY, float screenAspect) {
-    if (!g_barHwnd || !g_visible || g_collapsed) {
-        return TriggerChannel::None;
+void EnsureTriggerBarTopmost() {
+    if (!g_barHwnd || !g_visible || !IsWindowVisible(g_barHwnd)) {
+        return;
     }
-    const float aspect = (screenAspect > 0.1f) ? screenAspect : 1.0f;
-    const float px = (normX / aspect) * static_cast<float>(ScreenW());
-    const float py = normY * static_cast<float>(ScreenH());
-    const float hitR = static_cast<float>(GetButtonRadiusPx() + S(8));
-    const float hitR2 = hitR * hitR;
-
-    const TriggerChannel channels[3] = {
-        TriggerChannel::Green,
-        TriggerChannel::Yellow,
-        TriggerChannel::Red
-    };
-    TriggerChannel best = TriggerChannel::None;
-    float bestD2 = hitR2;
-    for (int i = 0; i < 3; ++i) {
-        const POINT c = GetLocalSlotCenter(i + 1);
-        const float cx = static_cast<float>(g_barLeft + c.x);
-        const float cy = static_cast<float>(g_barTop + c.y);
-        const float dx = px - cx;
-        const float dy = py - cy;
-        const float d2 = dx * dx + dy * dy;
-        if (d2 <= bestD2) {
-            bestD2 = d2;
-            best = channels[i];
+    const int sw = ScreenW();
+    const int sh = ScreenH();
+    const UINT dpi = GetDpiForSystem();
+    if (sw != g_lastScreenW || sh != g_lastScreenH || dpi != g_lastDpi) {
+        ComputeBarRectFromLayout();
+        RenderTriggerBar();
+        EnforceOverlayZOrder();
+        return;
+    }
+    if (g_activeChannel != TriggerChannel::None) {
+        return;
+    }
+    HWND topWnd = GetTopWindow(nullptr);
+    if (topWnd == g_barHwnd) {
+        return;
+    }
+    if (topWnd) {
+        wchar_t cls[64] = {};
+        if (GetClassNameW(topWnd, cls, static_cast<int>(std::size(cls))) > 0 &&
+            wcscmp(cls, L"#32768") == 0) {
+            return; // Do not cover an open Win32 popup quick menu.
         }
     }
-    return best;
+    EnforceOverlayZOrder();
+}
+
+bool IsTriggerBarColorHoldAlive() {
+    if (!g_colorHoldActive) {
+        return false;
+    }
+    if (!g_colorHoldUsingPointer) {
+        return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    }
+    POINTER_INFO pi = {};
+    if (!GetPointerInfo(g_colorHoldPointerId, &pi)) {
+        return false;
+    }
+    return (pi.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+}
+
+void CancelTriggerBarColorHold() {
+    if (g_colorHoldActive && !g_colorHoldUsingPointer && g_barHwnd && GetCapture() == g_barHwnd) {
+        ReleaseCapture();
+    }
+    g_colorHoldActive = false;
+    g_colorHoldUsingPointer = false;
+    g_colorHoldPointerId = 0;
+    g_pointerDrawContacts.clear();
 }
 
 void SetTriggerBarActiveChannel(TriggerChannel ch,
