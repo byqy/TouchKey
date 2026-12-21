@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ namespace {
 
 constexpr wchar_t kSettingsClass[] = L"TouchKey_Settings_Window";
 constexpr wchar_t kDiagCanvasClass[] = L"TouchKey_Diag_Canvas";
+constexpr wchar_t kScopeTabsClass[] = L"TouchKey_ScopeTabs_Bar";
 constexpr wchar_t kEditorClass[] = L"TouchKey_RuleEditor_Window";
 constexpr wchar_t kRecordCanvasClass[] = L"TouchKey_Record_Canvas";
 constexpr wchar_t kSysGesturesClass[] = L"TouchKey_SysGestures_Window";
@@ -49,6 +51,8 @@ enum {
     IDC_BTN_CHEATSHEET = 1014,
     IDC_BTN_EXIT = 1015,
     IDC_CHK_TRIGGER_BAR = 1016,
+    IDC_SCOPE_TABS = 1017,
+    IDC_LBL_RULES_HINT = 1018,
 };
 
 // Rule editor control IDs
@@ -109,13 +113,23 @@ enum {
     IDSG_BTN_CLOSE = 4002,
 };
 
+struct ScopeTabItem {
+    std::wstring key;   // L"__ALL__", L"" (global), or lowercase process exe
+    std::wstring label;
+    RECT rc = {};
+};
+
 struct SettingsUiState {
     AppContext* ctx = nullptr;
     HFONT font = nullptr;
     HFONT fontBold = nullptr;
     HFONT fontSmall = nullptr;
+    HBRUSH bgCardBrush = nullptr;
     UINT dpi = 96;
     bool updatingList = false;
+
+    RECT topCardRc = {};
+    RECT leftCardRc = {};
 
     HWND chkEnabled = nullptr;
     HWND chkToast = nullptr;
@@ -127,13 +141,41 @@ struct SettingsUiState {
     HWND btnExit = nullptr;
     HWND lblSens = nullptr;
     HWND cmbSens = nullptr;
+    HWND scopeTabsHwnd = nullptr;
+    HWND lblRulesHint = nullptr;
     HWND lvRules = nullptr;
+    HIMAGELIST rowHeightImgList = nullptr;
     HWND btnAdd = nullptr;
     HWND btnAddMobile = nullptr;
     HWND btnEdit = nullptr;
     HWND btnDelete = nullptr;
     HWND btnTest = nullptr;
     HWND diagCanvas = nullptr;
+
+    // Scope filter tabs & displayed row -> config.rules index mapping
+    std::wstring activeScopeKey = L"__ALL__";
+    std::vector<ScopeTabItem> scopeTabs;
+    std::vector<size_t> displayedRuleIndices;
+    int scopeScrollX = 0;
+    int scopeMaxScrollX = 0;
+    bool scopeDragging = false;
+    bool scopeMoved = false;
+    int scopeDragStartX = 0;
+    int scopeDragStartScroll = 0;
+
+    // Rules ListView swipe-select & inline toggle switch interaction state
+    bool swipeSelecting = false;
+    bool swipeUsingPointer = false;
+    UINT32 swipePointerId = 0;
+    bool swipeTargetCheck = true;
+    int swipeLastRow = -1;
+
+    bool switchDragging = false;
+    bool switchUsingPointer = false;
+    UINT32 switchPointerId = 0;
+    int switchRow = -1;
+    int switchDownX = 0;
+    bool switchDragged = false;
 };
 
 struct EditorState {
@@ -308,14 +350,26 @@ LRESULT CALLBACK DiagCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             Gdiplus::Graphics g(memDc);
             g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
             g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-            g.Clear(Gdiplus::Color(255, 248, 250, 252));
+            g.Clear(Gdiplus::Color(255, 243, 246, 250));
 
-            // Subtle border
-            Gdiplus::Pen borderPen(Gdiplus::Color(255, 203, 213, 225), 1.0f);
-            g.DrawRectangle(&borderPen, 0, 0, w - 1, h - 1);
+            // Matching Fluent rounded white card container
+            const float cardR = 10.0f * sc;
+            Gdiplus::GraphicsPath cardPath;
+            const float cwF = static_cast<float>(w) - 1.0f;
+            const float chF = static_cast<float>(h) - 1.0f;
+            const float d = cardR * 2.0f;
+            cardPath.AddArc(0.0f, 0.0f, d, d, 180.0f, 90.0f);
+            cardPath.AddArc(cwF - d, 0.0f, d, d, 270.0f, 90.0f);
+            cardPath.AddArc(cwF - d, chF - d, d, d, 0.0f, 90.0f);
+            cardPath.AddArc(0.0f, chF - d, d, d, 90.0f, 90.0f);
+            cardPath.CloseFigure();
 
-            // Light grid
-            Gdiplus::Pen gridPen(Gdiplus::Color(110, 203, 213, 225), 1.0f);
+            Gdiplus::SolidBrush cardBg(Gdiplus::Color(255, 255, 255, 255));
+            g.FillPath(&cardBg, &cardPath);
+
+            // Light grid clipped inside the rounded card
+            g.SetClip(&cardPath);
+            Gdiplus::Pen gridPen(Gdiplus::Color(90, 203, 213, 225), 1.0f);
             const int step = std::max(24, static_cast<int>(36.0f * sc));
             for (int x = step; x < w; x += step) {
                 g.DrawLine(&gridPen, x, 0, x, h);
@@ -323,6 +377,10 @@ LRESULT CALLBACK DiagCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             for (int y = step; y < h; y += step) {
                 g.DrawLine(&gridPen, 0, y, w, y);
             }
+            g.ResetClip();
+
+            Gdiplus::Pen borderPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+            g.DrawPath(&borderPen, &cardPath);
 
             if (g_settingsState && g_settingsState->ctx) {
                 AppContext* ctx = g_settingsState->ctx;
@@ -1169,6 +1227,20 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
 }
 
 // ---------- Main Settings Window ----------
+void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+    if (r * 2.0f > w) r = w * 0.5f;
+    if (r * 2.0f > h) r = h * 0.5f;
+    const float d = r * 2.0f;
+    path.AddArc(x, y, d, d, 180.0f, 90.0f);
+    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
+    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
+    path.CloseFigure();
+}
+
+void PopulateRulesList(SettingsUiState* st);
+void RebuildScopeTabs(SettingsUiState* st);
+
 void LayoutSettingsWindow(SettingsUiState* st, HWND hwnd) {
     if (!st) return;
     RECT rc = {};
@@ -1177,90 +1249,763 @@ void LayoutSettingsWindow(SettingsUiState* st, HWND hwnd) {
     const int ch = rc.bottom - rc.top;
     auto S = [dpi = st->dpi](int v) { return Dpi(dpi, v); };
 
-    const int mx = S(14);
-    const int topY = S(12);
-    int tx = mx;
+    const int mx = S(16);
+    const int topY = S(14);
+    const int topCardH = S(58);
+    st->topCardRc = {mx, topY, cw - mx, topY + topCardH};
 
-    MoveWindow(st->chkEnabled, tx, topY, S(88), S(36), TRUE); tx += S(92);
-    MoveWindow(st->chkToast, tx, topY, S(88), S(36), TRUE); tx += S(92);
-    MoveWindow(st->chkAutostart, tx, topY, S(78), S(36), TRUE); tx += S(82);
-    MoveWindow(st->chkTriggerBar, tx, topY, S(68), S(36), TRUE); tx += S(72);
+    const int ctlY = topY + S(11);
+    const int ctlH = S(36);
+    int tx = mx + S(12);
 
-    MoveWindow(st->lblSens, tx, topY + S(4), S(48), S(28), TRUE); tx += S(48);
-    MoveWindow(st->cmbSens, tx, topY + S(4), S(94), S(200), TRUE);
+    MoveWindow(st->chkEnabled, tx, ctlY, S(114), ctlH, TRUE); tx += S(120);
+    MoveWindow(st->chkTriggerBar, tx, ctlY, S(74), ctlH, TRUE); tx += S(80);
+    MoveWindow(st->chkToast, tx, ctlY, S(74), ctlH, TRUE); tx += S(80);
+    MoveWindow(st->chkAutostart, tx, ctlY, S(86), ctlH, TRUE); tx += S(94);
 
-    // Right-aligned toolbar buttons
-    const int wExit = S(54);
-    const int wSys = S(128);
-    const int wSheet = S(76);
-    const int wElev = S(112);
-    int rx = cw - mx;
-    rx -= wExit; MoveWindow(st->btnExit, rx, topY, wExit, S(36), TRUE);
-    rx -= (S(6) + wSys); MoveWindow(st->btnTouchSettings, rx, topY, wSys, S(36), TRUE);
-    rx -= (S(6) + wSheet); MoveWindow(st->btnCheatSheet, rx, topY, wSheet, S(36), TRUE);
-    rx -= (S(6) + wElev); MoveWindow(st->btnElevate, rx, topY, wElev, S(36), TRUE);
+    MoveWindow(st->lblSens, tx, ctlY + S(4), S(48), S(28), TRUE); tx += S(48);
+    MoveWindow(st->cmbSens, tx, ctlY + S(4), S(96), S(200), TRUE);
 
-    // Panes
-    const int bodyY = topY + S(48);
-    const int bodyH = std::max(S(160), ch - bodyY - S(14));
-    const int leftW = std::max(S(420), static_cast<int>((cw - mx * 2 - S(14)) * 0.56f));
+    // Right-aligned toolbar pills inside Top Card
+    const int wExit = S(58);
+    const int wSys = S(84);
+    const int wSheet = S(78);
+    const int wElev = S(104);
+    int rx = cw - mx - S(12);
+    rx -= wExit; MoveWindow(st->btnExit, rx, ctlY, wExit, ctlH, TRUE);
+    rx -= (S(6) + wSys); MoveWindow(st->btnTouchSettings, rx, ctlY, wSys, ctlH, TRUE);
+    rx -= (S(6) + wSheet); MoveWindow(st->btnCheatSheet, rx, ctlY, wSheet, ctlH, TRUE);
+    rx -= (S(6) + wElev); MoveWindow(st->btnElevate, rx, ctlY, wElev, ctlH, TRUE);
+
+    // Main body: Left Rules Card (~60%) + Right Diagnostic Card (~40%)
+    const int bodyY = topY + topCardH + S(12);
+    const int bodyH = std::max(S(200), ch - bodyY - S(14));
+    const int leftW = std::max(S(480), static_cast<int>((cw - mx * 2 - S(14)) * 0.60f));
+    st->leftCardRc = {mx, bodyY, mx + leftW, bodyY + bodyH};
+
+    const int cardPad = S(12);
+    const int innerX = mx + cardPad;
+    const int innerW = std::max(S(240), leftW - cardPad * 2);
+    const int scopeBarH = S(36);
+    const int hintH = S(20);
     const int btnRowH = S(40);
-    const int lvH = std::max(S(100), bodyH - btnRowH - S(10));
 
-    MoveWindow(st->lvRules, mx, bodyY, leftW, lvH, TRUE);
+    int cy = bodyY + S(10);
+    MoveWindow(st->scopeTabsHwnd, innerX, cy, innerW, scopeBarH, TRUE);
+    cy += scopeBarH + S(4);
+    MoveWindow(st->lblRulesHint, innerX + S(2), cy, innerW - S(4), hintH, TRUE);
+    cy += hintH + S(6);
 
-    const int bY = bodyY + lvH + S(10);
-    const int bGap = S(6);
-    const int bW = (leftW - bGap * 4) / 5;
-    MoveWindow(st->btnAdd, mx, bY, bW, btnRowH, TRUE);
-    MoveWindow(st->btnAddMobile, mx + (bW + bGap), bY, bW, btnRowH, TRUE);
-    MoveWindow(st->btnEdit, mx + (bW + bGap) * 2, bY, bW, btnRowH, TRUE);
-    MoveWindow(st->btnDelete, mx + (bW + bGap) * 3, bY, bW, btnRowH, TRUE);
-    MoveWindow(st->btnTest, mx + (bW + bGap) * 4, bY, bW, btnRowH, TRUE);
+    const int lvH = std::max(S(100), (bodyY + bodyH - cardPad - btnRowH - S(10)) - cy);
+    MoveWindow(st->lvRules, innerX, cy, innerW, lvH, TRUE);
+
+    const int bY = cy + lvH + S(10);
+    const int bGap = S(8);
+    const int bW = (innerW - bGap * 4) / 5;
+    MoveWindow(st->btnAdd, innerX, bY, bW, btnRowH, TRUE);
+    MoveWindow(st->btnAddMobile, innerX + (bW + bGap), bY, bW, btnRowH, TRUE);
+    MoveWindow(st->btnEdit, innerX + (bW + bGap) * 2, bY, bW, btnRowH, TRUE);
+    MoveWindow(st->btnDelete, innerX + (bW + bGap) * 3, bY, bW, btnRowH, TRUE);
+    MoveWindow(st->btnTest, innerX + (bW + bGap) * 4, bY, bW, btnRowH, TRUE);
 
     const int rightX = mx + leftW + S(14);
     const int rightW = std::max(S(240), cw - rightX - mx);
     MoveWindow(st->diagCanvas, rightX, bodyY, rightW, bodyH, TRUE);
 
-    // Adjust listview column widths proportionally
-    ListView_SetColumnWidth(st->lvRules, 0, static_cast<int>(leftW * 0.28f));
-    ListView_SetColumnWidth(st->lvRules, 1, static_cast<int>(leftW * 0.24f));
-    ListView_SetColumnWidth(st->lvRules, 2, static_cast<int>(leftW * 0.22f));
-    ListView_SetColumnWidth(st->lvRules, 3, static_cast<int>(leftW * 0.24f));
+    // 4 clean columns: Name (with batch checkbox) | Gesture | Action | Toggle Switch
+    const int wToggle = std::max(S(68), static_cast<int>(innerW * 0.14f));
+    const int remW = std::max(S(240), innerW - wToggle - S(22));
+    const int w0 = static_cast<int>(remW * 0.30f);
+    const int w1 = static_cast<int>(remW * 0.33f);
+    const int w2 = std::max(S(80), remW - w0 - w1);
+    ListView_SetColumnWidth(st->lvRules, 0, w0);
+    ListView_SetColumnWidth(st->lvRules, 1, w1);
+    ListView_SetColumnWidth(st->lvRules, 2, w2);
+    ListView_SetColumnWidth(st->lvRules, 3, wToggle);
+
+    InvalidateRect(hwnd, nullptr, FALSE);
+    if (st->scopeTabsHwnd) {
+        InvalidateRect(st->scopeTabsHwnd, nullptr, FALSE);
+    }
+}
+
+std::vector<int> GetCheckedVisibleRows(SettingsUiState* st) {
+    std::vector<int> out;
+    if (!st || !st->lvRules) return out;
+    const int count = std::min<int>(ListView_GetItemCount(st->lvRules),
+                                    static_cast<int>(st->displayedRuleIndices.size()));
+    for (int i = 0; i < count; ++i) {
+        if (ListView_GetCheckState(st->lvRules, i)) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+bool TryGetRuleIndexForRow(SettingsUiState* st, int row, size_t& outRuleIdx) {
+    if (!st || !st->ctx || row < 0) return false;
+    const size_t r = static_cast<size_t>(row);
+    if (r >= st->displayedRuleIndices.size()) return false;
+    const size_t idx = st->displayedRuleIndices[r];
+    if (idx >= st->ctx->config.rules.size()) return false;
+    outRuleIdx = idx;
+    return true;
+}
+
+void UpdateDeleteButtonLabel(SettingsUiState* st) {
+    if (!st || !st->btnDelete) return;
+    const auto checked = GetCheckedVisibleRows(st);
+    if (checked.empty()) {
+        SetWindowTextW(st->btnDelete, L"删除");
+    } else {
+        const std::wstring txt = L"删除 (" + std::to_wstring(checked.size()) + L")";
+        SetWindowTextW(st->btnDelete, txt.c_str());
+    }
+    InvalidateRect(st->btnDelete, nullptr, FALSE);
+}
+
+void SetRuleEnabledFromList(SettingsUiState* st, int row, bool enabled) {
+    size_t ruleIdx = 0;
+    if (!TryGetRuleIndexForRow(st, row, ruleIdx)) return;
+    auto& rule = st->ctx->config.rules[ruleIdx];
+    if (rule.enabled == enabled) return;
+    rule.enabled = enabled;
+    SaveConfig(st->ctx->config);
+    if (st->ctx->onConfigChanged) st->ctx->onConfigChanged(st->ctx);
+    ListView_RedrawItems(st->lvRules, row, row);
+    UpdateWindow(st->lvRules);
+}
+
+bool IsListSynthesizedTouchMouse() {
+    const ULONG_PTR extra = static_cast<ULONG_PTR>(GetMessageExtraInfo());
+    return (extra & 0xFFFFFF00) == 0xFF515700;
+}
+
+void ApplySwipeCheckRange(SettingsUiState* st, int fromRow, int toRow) {
+    if (!st || !st->lvRules) return;
+    const int count = ListView_GetItemCount(st->lvRules);
+    if (count <= 0) return;
+    const int lo = std::clamp(std::min(fromRow, toRow), 0, count - 1);
+    const int hi = std::clamp(std::max(fromRow, toRow), 0, count - 1);
+    st->updatingList = true;
+    for (int r = lo; r <= hi; ++r) {
+        ListView_SetCheckState(st->lvRules, r, st->swipeTargetCheck ? TRUE : FALSE);
+    }
+    st->updatingList = false;
+    UpdateDeleteButtonLabel(st);
+}
+
+int HitTestRowByY(HWND lv, int y, UINT dpi) {
+    LVHITTESTINFO hti = {};
+    hti.pt = {Dpi(dpi, 14), y};
+    return ListView_HitTest(lv, &hti);
+}
+
+bool HandleRulesListDown(HWND lv, SettingsUiState* st, POINT clientPt, bool usingPointer, UINT32 pid) {
+    if (!st || !st->ctx) return false;
+    LVHITTESTINFO hti = {};
+    hti.pt = clientPt;
+    const int row = ListView_SubItemHitTest(lv, &hti);
+    size_t ruleIdx = 0;
+    if (!TryGetRuleIndexForRow(st, row, ruleIdx)) {
+        return false;
+    }
+
+    // 1. Toggle switch column (col 3): tap or slide horizontally to enable/disable rule.
+    if (hti.iSubItem == 3) {
+        st->switchDragging = true;
+        st->switchUsingPointer = usingPointer;
+        st->switchPointerId = pid;
+        st->switchRow = row;
+        st->switchDownX = clientPt.x;
+        st->switchDragged = false;
+        if (!usingPointer) {
+            SetCapture(lv);
+        }
+        return true;
+    }
+
+    // 2. Left checkbox strip (col 0 state icon / left margin): tap or swipe vertically to batch-select.
+    const int checkStripW = Dpi(st->dpi, 36);
+    if (hti.iSubItem == 0 && ((hti.flags & LVHT_ONITEMSTATEICON) || clientPt.x <= checkStripW)) {
+        st->swipeSelecting = true;
+        st->swipeUsingPointer = usingPointer;
+        st->swipePointerId = pid;
+        st->swipeTargetCheck = !ListView_GetCheckState(lv, row);
+        st->swipeLastRow = row;
+        ApplySwipeCheckRange(st, row, row);
+        if (!usingPointer) {
+            SetCapture(lv);
+        }
+        return true;
+    }
+
+    return false;
+}
+
+bool HandleRulesListMove(HWND lv, SettingsUiState* st, POINT clientPt, bool usingPointer, UINT32 pid) {
+    if (!st || !st->ctx) return false;
+    if (st->switchDragging && st->switchUsingPointer == usingPointer && (!usingPointer || st->switchPointerId == pid)) {
+        const int dx = clientPt.x - st->switchDownX;
+        if (std::abs(dx) >= Dpi(st->dpi, 8)) {
+            st->switchDragged = true;
+            SetRuleEnabledFromList(st, st->switchRow, dx > 0);
+        }
+        return true;
+    }
+    if (st->swipeSelecting && st->swipeUsingPointer == usingPointer && (!usingPointer || st->swipePointerId == pid)) {
+        const int curRow = HitTestRowByY(lv, clientPt.y, st->dpi);
+        if (curRow >= 0 && curRow != st->swipeLastRow) {
+            ApplySwipeCheckRange(st, st->swipeLastRow, curRow);
+            st->swipeLastRow = curRow;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool HandleRulesListUp(HWND lv, SettingsUiState* st, bool usingPointer, UINT32 pid, bool canceled) {
+    if (!st || !st->ctx) return false;
+    if (st->switchDragging && st->switchUsingPointer == usingPointer && (!usingPointer || st->switchPointerId == pid)) {
+        const int row = st->switchRow;
+        const bool dragged = st->switchDragged;
+        st->switchDragging = false;
+        st->switchRow = -1;
+        st->switchDragged = false;
+        if (!usingPointer && GetCapture() == lv) {
+            ReleaseCapture();
+        }
+        size_t ruleIdx = 0;
+        if (!canceled && !dragged && TryGetRuleIndexForRow(st, row, ruleIdx)) {
+            SetRuleEnabledFromList(st, row, !st->ctx->config.rules[ruleIdx].enabled);
+        }
+        return true;
+    }
+    if (st->swipeSelecting && st->swipeUsingPointer == usingPointer && (!usingPointer || st->swipePointerId == pid)) {
+        st->swipeSelecting = false;
+        st->swipeLastRow = -1;
+        if (!usingPointer && GetCapture() == lv) {
+            ReleaseCapture();
+        }
+        return true;
+    }
+    return false;
+}
+
+LRESULT CALLBACK RulesListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
+    UNREFERENCED_PARAMETER(uIdSubclass);
+    auto* st = reinterpret_cast<SettingsUiState*>(dwRefData);
+    switch (msg) {
+    case WM_POINTERDOWN: {
+        POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
+                    static_cast<int>(static_cast<short>(HIWORD(lParam)))};
+        ScreenToClient(hwnd, &pt);
+        if (HandleRulesListDown(hwnd, st, pt, true, GET_POINTERID_WPARAM(wParam))) {
+            return 0;
+        }
+        break;
+    }
+    case WM_POINTERUPDATE: {
+        POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
+                    static_cast<int>(static_cast<short>(HIWORD(lParam)))};
+        ScreenToClient(hwnd, &pt);
+        if (HandleRulesListMove(hwnd, st, pt, true, GET_POINTERID_WPARAM(wParam))) {
+            return 0;
+        }
+        break;
+    }
+    case WM_POINTERUP:
+        if (HandleRulesListUp(hwnd, st, true, GET_POINTERID_WPARAM(wParam), false)) {
+            return 0;
+        }
+        break;
+    case WM_POINTERCAPTURECHANGED:
+        if (HandleRulesListUp(hwnd, st, true, GET_POINTERID_WPARAM(wParam), true)) {
+            return 0;
+        }
+        break;
+    case WM_LBUTTONDOWN: {
+        if (IsListSynthesizedTouchMouse()) {
+            if (st && (st->swipeSelecting || st->switchDragging)) {
+                return 0;
+            }
+            break;
+        }
+        POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
+                    static_cast<int>(static_cast<short>(HIWORD(lParam)))};
+        if (HandleRulesListDown(hwnd, st, pt, false, 0)) {
+            return 0;
+        }
+        break;
+    }
+    case WM_MOUSEMOVE: {
+        if (IsListSynthesizedTouchMouse()) {
+            if (st && (st->swipeSelecting || st->switchDragging)) {
+                return 0;
+            }
+            break;
+        }
+        POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
+                    static_cast<int>(static_cast<short>(HIWORD(lParam)))};
+        if (HandleRulesListMove(hwnd, st, pt, false, 0)) {
+            return 0;
+        }
+        break;
+    }
+    case WM_LBUTTONUP:
+        if (IsListSynthesizedTouchMouse()) {
+            if (st && (st->swipeSelecting || st->switchDragging)) {
+                return 0;
+            }
+            break;
+        }
+        if (HandleRulesListUp(hwnd, st, false, 0, false)) {
+            return 0;
+        }
+        break;
+    case WM_CANCELMODE:
+        if (st) {
+            HandleRulesListUp(hwnd, st, st->switchUsingPointer, st->switchPointerId, true);
+            HandleRulesListUp(hwnd, st, st->swipeUsingPointer, st->swipePointerId, true);
+        }
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, RulesListSubclassProc, uIdSubclass);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+void DrawRuleToggleSwitch(HDC hdc, const RECT& cellRc, bool enabled, UINT dpi) {
+    const float sc = static_cast<float>(dpi) / 96.0f;
+    const float cellW = static_cast<float>(cellRc.right - cellRc.left);
+    const float cellH = static_cast<float>(cellRc.bottom - cellRc.top);
+    const float trackH = std::min(20.0f * sc, std::max(14.0f * sc, cellH - 10.0f * sc));
+    const float trackW = std::min(38.0f * sc, std::max(trackH * 1.9f, cellW - 14.0f * sc));
+    const float x = static_cast<float>(cellRc.left) + (cellW - trackW) * 0.5f;
+    const float y = static_cast<float>(cellRc.top) + (cellH - trackH) * 0.5f;
+
+    Gdiplus::Graphics g(hdc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+
+    Gdiplus::GraphicsPath path;
+    const float d = trackH;
+    path.AddArc(x, y, d, d, 90.0f, 180.0f);
+    path.AddArc(x + trackW - d, y, d, d, 270.0f, 180.0f);
+    path.CloseFigure();
+
+    Gdiplus::SolidBrush trackBr(enabled ? Gdiplus::Color(255, 34, 197, 94)
+                                        : Gdiplus::Color(255, 203, 213, 225));
+    g.FillPath(&trackBr, &path);
+
+    Gdiplus::Pen borderPen(enabled ? Gdiplus::Color(255, 22, 163, 74)
+                                   : Gdiplus::Color(255, 148, 163, 184), 1.0f);
+    g.DrawPath(&borderPen, &path);
+
+    const float pad = 2.2f * sc;
+    const float knobD = std::max(8.0f, trackH - pad * 2.0f);
+    const float knobX = enabled ? (x + trackW - pad - knobD) : (x + pad);
+    const float knobY = y + (trackH - knobD) * 0.5f;
+    Gdiplus::SolidBrush knobBr(Gdiplus::Color(255, 255, 255, 255));
+    g.FillEllipse(&knobBr, knobX, knobY, knobD, knobD);
+}
+
+// ---------- Scope Filter Pill Bar ----------
+void RebuildScopeTabs(SettingsUiState* st) {
+    if (!st || !st->ctx) return;
+    st->scopeTabs.clear();
+    const auto& rules = st->ctx->config.rules;
+
+    size_t globalCount = 0;
+    std::map<std::wstring, size_t> appCounts;
+    for (const auto& r : rules) {
+        const std::wstring proc = ToLowerTrim(r.targetProcess);
+        if (proc.empty()) {
+            ++globalCount;
+        } else {
+            ++appCounts[proc];
+        }
+    }
+
+    st->scopeTabs.push_back({L"__ALL__", L"全部 (" + std::to_wstring(rules.size()) + L")", {}});
+    st->scopeTabs.push_back({L"", L"全局 (" + std::to_wstring(globalCount) + L")", {}});
+    for (const auto& kv : appCounts) {
+        st->scopeTabs.push_back({kv.first, kv.first + L" (" + std::to_wstring(kv.second) + L")", {}});
+    }
+
+    bool activeExists = false;
+    for (const auto& t : st->scopeTabs) {
+        if (t.key == st->activeScopeKey) {
+            activeExists = true;
+            break;
+        }
+    }
+    if (!activeExists) {
+        st->activeScopeKey = L"__ALL__";
+        st->scopeScrollX = 0;
+    }
+
+    if (st->scopeTabsHwnd) {
+        InvalidateRect(st->scopeTabsHwnd, nullptr, FALSE);
+    }
+}
+
+void SelectScopeTabAtPoint(SettingsUiState* st, int x, int y) {
+    if (!st) return;
+    for (const auto& tab : st->scopeTabs) {
+        if (x >= tab.rc.left && x <= tab.rc.right && y >= tab.rc.top && y <= tab.rc.bottom) {
+            if (st->activeScopeKey != tab.key) {
+                st->activeScopeKey = tab.key;
+                PopulateRulesList(st);
+            }
+            if (st->scopeTabsHwnd) {
+                InvalidateRect(st->scopeTabsHwnd, nullptr, FALSE);
+            }
+            return;
+        }
+    }
+}
+
+LRESULT CALLBACK ScopeTabsProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    SettingsUiState* st = g_settingsState;
+    switch (msg) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_LBUTTONDOWN: {
+        if (!st) return 0;
+        const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        st->scopeDragging = true;
+        st->scopeMoved = false;
+        st->scopeDragStartX = x;
+        st->scopeDragStartScroll = st->scopeScrollX;
+        SetCapture(hwnd);
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!st || !st->scopeDragging) return 0;
+        const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int dx = x - st->scopeDragStartX;
+        if (std::abs(dx) >= Dpi(st->dpi, 6)) {
+            st->scopeMoved = true;
+        }
+        if (st->scopeMoved && st->scopeMaxScrollX > 0) {
+            st->scopeScrollX = std::clamp(st->scopeDragStartScroll - dx, 0, st->scopeMaxScrollX);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        if (!st || !st->scopeDragging) return 0;
+        const int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+        const int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
+        const bool moved = st->scopeMoved;
+        st->scopeDragging = false;
+        st->scopeMoved = false;
+        if (GetCapture() == hwnd) ReleaseCapture();
+        if (!moved) {
+            SelectScopeTabAtPoint(st, x, y);
+        }
+        return 0;
+    }
+    case WM_CANCELMODE:
+        if (st && st->scopeDragging) {
+            st->scopeDragging = false;
+            st->scopeMoved = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps = {};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        const int w = std::max<int>(1, rc.right - rc.left);
+        const int h = std::max<int>(1, rc.bottom - rc.top);
+
+        HDC memDc = CreateCompatibleDC(hdc);
+        HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+        HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+
+        {
+            Gdiplus::Graphics g(memDc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+            g.Clear(Gdiplus::Color(255, 255, 255, 255));
+
+            if (st) {
+                const float sc = static_cast<float>(st->dpi) / 96.0f;
+                Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+                Gdiplus::Font labelFont(&ff, 12.0f * sc, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+                Gdiplus::Font activeFont(&ff, 12.0f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                Gdiplus::Font prefixFont(&ff, 11.5f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+
+                Gdiplus::StringFormat sf;
+                sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+                sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+                // Prefix label
+                const float prefixW = 68.0f * sc;
+                Gdiplus::SolidBrush prefixBr(Gdiplus::Color(255, 100, 116, 139));
+                Gdiplus::StringFormat leftSf;
+                leftSf.SetAlignment(Gdiplus::StringAlignmentNear);
+                leftSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                g.DrawString(L"生效范围:", -1, &prefixFont,
+                             Gdiplus::RectF(0.0f, 0.0f, prefixW, static_cast<float>(h)), &leftSf, &prefixBr);
+
+                const float clipX = prefixW + 2.0f * sc;
+                g.SetClip(Gdiplus::RectF(clipX, 0.0f, std::max(10.0f, static_cast<float>(w) - clipX), static_cast<float>(h)));
+
+                const float pillH = std::min(static_cast<float>(h) - 4.0f * sc, 29.0f * sc);
+                const float pillY = (static_cast<float>(h) - pillH) * 0.5f;
+                const float gap = 7.0f * sc;
+                const float padX = 12.0f * sc;
+
+                // Measure total width first for scroll clamping
+                float totalW = 0.0f;
+                std::vector<float> tabWidths(st->scopeTabs.size(), 60.0f * sc);
+                for (size_t i = 0; i < st->scopeTabs.size(); ++i) {
+                    const bool active = (st->scopeTabs[i].key == st->activeScopeKey);
+                    Gdiplus::RectF bound;
+                    g.MeasureString(st->scopeTabs[i].label.c_str(), -1, active ? &activeFont : &labelFont,
+                                    Gdiplus::PointF(0, 0), &bound);
+                    tabWidths[i] = std::max(54.0f * sc, bound.Width + padX * 2.0f);
+                    totalW += tabWidths[i] + (i > 0 ? gap : 0.0f);
+                }
+                const float availW = std::max(10.0f, static_cast<float>(w) - clipX);
+                st->scopeMaxScrollX = std::max(0, static_cast<int>(std::ceil(totalW - availW + 6.0f * sc)));
+                st->scopeScrollX = std::clamp(st->scopeScrollX, 0, st->scopeMaxScrollX);
+
+                float x = clipX - static_cast<float>(st->scopeScrollX);
+                for (size_t i = 0; i < st->scopeTabs.size(); ++i) {
+                    const float tw = tabWidths[i];
+                    const bool active = (st->scopeTabs[i].key == st->activeScopeKey);
+                    st->scopeTabs[i].rc = {
+                        static_cast<LONG>(std::floor(x)),
+                        static_cast<LONG>(std::floor(pillY)),
+                        static_cast<LONG>(std::ceil(x + tw)),
+                        static_cast<LONG>(std::ceil(pillY + pillH))
+                    };
+
+                    Gdiplus::GraphicsPath pill;
+                    AddRoundedRectPath(pill, x, pillY, tw, pillH, pillH * 0.5f);
+                    Gdiplus::SolidBrush fillBr(active ? Gdiplus::Color(255, 37, 99, 235)
+                                                      : Gdiplus::Color(255, 241, 245, 249));
+                    g.FillPath(&fillBr, &pill);
+                    if (!active) {
+                        Gdiplus::Pen borderPen(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+                        g.DrawPath(&borderPen, &pill);
+                    }
+
+                    Gdiplus::SolidBrush txtBr(active ? Gdiplus::Color(255, 255, 255, 255)
+                                                     : Gdiplus::Color(255, 51, 65, 85));
+                    g.DrawString(st->scopeTabs[i].label.c_str(), -1, active ? &activeFont : &labelFont,
+                                 Gdiplus::RectF(x, pillY, tw, pillH), &sf, &txtBr);
+                    x += tw + gap;
+                }
+            }
+        }
+
+        BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(memDc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---------- Owner-Drawn Fluent Buttons ----------
+void DrawModernSettingsButton(const DRAWITEMSTRUCT* dis, SettingsUiState* st) {
+    if (!dis || !st || !st->ctx) return;
+    const UINT id = dis->CtlID;
+    const RECT rc = dis->rcItem;
+    const int w = std::max<int>(1, rc.right - rc.left);
+    const int h = std::max<int>(1, rc.bottom - rc.top);
+    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const float sc = static_cast<float>(st->dpi) / 96.0f;
+
+    std::wstring text = GetWindowTextStr(dis->hwndItem);
+    Gdiplus::Color bgCol(255, 248, 250, 252);
+    Gdiplus::Color borderCol(255, 203, 213, 225);
+    Gdiplus::Color textCol(255, 30, 41, 59);
+    bool boldText = false;
+    bool drawStatusDot = false;
+    Gdiplus::Color dotCol(255, 34, 197, 94);
+    float radius = 8.0f * sc;
+
+    if (id == IDC_CHK_ENABLED) {
+        const bool on = st->ctx->config.enabled;
+        text = on ? L"手势已启用" : L"手势已暂停";
+        boldText = true;
+        drawStatusDot = true;
+        radius = static_cast<float>(h) * 0.48f;
+        bgCol = on ? (pressed ? Gdiplus::Color(255, 22, 163, 74) : Gdiplus::Color(255, 16, 185, 129))
+                   : (pressed ? Gdiplus::Color(255, 217, 119, 6) : Gdiplus::Color(255, 245, 158, 11));
+        borderCol = bgCol;
+        textCol = Gdiplus::Color(255, 255, 255, 255);
+        dotCol = Gdiplus::Color(255, 255, 255, 255);
+    } else if (id == IDC_CHK_TRIGGER_BAR || id == IDC_CHK_TOAST || id == IDC_CHK_AUTOSTART) {
+        bool on = false;
+        if (id == IDC_CHK_TRIGGER_BAR) on = st->ctx->config.triggerBarVisible;
+        else if (id == IDC_CHK_TOAST) on = st->ctx->config.toastEnabled;
+        else if (id == IDC_CHK_AUTOSTART) on = IsAutostartEnabled();
+        drawStatusDot = true;
+        radius = static_cast<float>(h) * 0.48f;
+        bgCol = on ? (pressed ? Gdiplus::Color(255, 219, 234, 254) : Gdiplus::Color(255, 239, 246, 255))
+                   : (pressed ? Gdiplus::Color(255, 226, 232, 240) : Gdiplus::Color(255, 241, 245, 249));
+        borderCol = on ? Gdiplus::Color(255, 147, 197, 253) : Gdiplus::Color(255, 203, 213, 225);
+        textCol = on ? Gdiplus::Color(255, 29, 78, 216) : Gdiplus::Color(255, 100, 116, 139);
+        dotCol = on ? Gdiplus::Color(255, 37, 99, 235) : Gdiplus::Color(255, 148, 163, 184);
+    } else if (id == IDC_BTN_ADD) {
+        boldText = true;
+        bgCol = pressed ? Gdiplus::Color(255, 29, 78, 216) : Gdiplus::Color(255, 37, 99, 235);
+        borderCol = bgCol;
+        textCol = Gdiplus::Color(255, 255, 255, 255);
+    } else if (id == IDC_BTN_ADD_MOBILE) {
+        boldText = true;
+        bgCol = pressed ? Gdiplus::Color(255, 219, 234, 254) : Gdiplus::Color(255, 239, 246, 255);
+        borderCol = Gdiplus::Color(255, 147, 197, 253);
+        textCol = Gdiplus::Color(255, 29, 78, 216);
+    } else if (id == IDC_BTN_DELETE) {
+        const bool hasChecked = !GetCheckedVisibleRows(st).empty();
+        if (hasChecked) {
+            boldText = true;
+            bgCol = pressed ? Gdiplus::Color(255, 220, 38, 38) : Gdiplus::Color(255, 239, 68, 68);
+            borderCol = bgCol;
+            textCol = Gdiplus::Color(255, 255, 255, 255);
+        } else {
+            bgCol = pressed ? Gdiplus::Color(255, 254, 226, 226) : Gdiplus::Color(255, 254, 242, 242);
+            borderCol = Gdiplus::Color(255, 252, 165, 165);
+            textCol = Gdiplus::Color(255, 185, 28, 28);
+        }
+    } else if (id == IDC_BTN_EXIT) {
+        bgCol = pressed ? Gdiplus::Color(255, 254, 226, 226) : Gdiplus::Color(255, 254, 242, 242);
+        borderCol = Gdiplus::Color(255, 252, 165, 165);
+        textCol = Gdiplus::Color(255, 185, 28, 28);
+    } else if (id == IDC_BTN_ELEVATE) {
+        if (disabled || st->ctx->isElevated) {
+            text = L"已获管理员";
+            bgCol = Gdiplus::Color(255, 236, 253, 245);
+            borderCol = Gdiplus::Color(255, 167, 243, 208);
+            textCol = Gdiplus::Color(255, 6, 95, 70);
+        } else {
+            bgCol = pressed ? Gdiplus::Color(255, 253, 230, 138) : Gdiplus::Color(255, 255, 251, 235);
+            borderCol = Gdiplus::Color(255, 252, 211, 77);
+            textCol = Gdiplus::Color(255, 146, 64, 14);
+        }
+    } else {
+        bgCol = pressed ? Gdiplus::Color(255, 226, 232, 240) : Gdiplus::Color(255, 248, 250, 252);
+        borderCol = Gdiplus::Color(255, 203, 213, 225);
+        textCol = Gdiplus::Color(255, 51, 65, 85);
+    }
+
+    HDC memDc = CreateCompatibleDC(dis->hDC);
+    HBITMAP memBmp = CreateCompatibleBitmap(dis->hDC, w, h);
+    HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+
+    {
+        Gdiplus::Graphics g(memDc);
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+        g.Clear(Gdiplus::Color(255, 255, 255, 255));
+
+        Gdiplus::GraphicsPath path;
+        AddRoundedRectPath(path, 0.5f, 0.5f, static_cast<float>(w) - 1.5f, static_cast<float>(h) - 1.5f, radius);
+        Gdiplus::SolidBrush fillBr(bgCol);
+        g.FillPath(&fillBr, &path);
+        Gdiplus::Pen borderPen(borderCol, 1.0f);
+        g.DrawPath(&borderPen, &path);
+
+        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+        Gdiplus::Font f(&ff, 12.0f * sc, boldText ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::SolidBrush txtBr(textCol);
+        Gdiplus::StringFormat sf;
+        sf.SetAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        sf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+        if (drawStatusDot) {
+            const float dotD = 7.0f * sc;
+            Gdiplus::RectF bound;
+            g.MeasureString(text.c_str(), -1, &f, Gdiplus::PointF(0, 0), &bound);
+            const float gap = 5.0f * sc;
+            const float total = dotD + gap + bound.Width;
+            const float startX = std::max(6.0f * sc, (static_cast<float>(w) - total) * 0.5f);
+            Gdiplus::SolidBrush dBr(dotCol);
+            g.FillEllipse(&dBr, startX, (static_cast<float>(h) - dotD) * 0.5f, dotD, dotD);
+            Gdiplus::StringFormat nearSf;
+            nearSf.SetAlignment(Gdiplus::StringAlignmentNear);
+            nearSf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+            nearSf.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+            g.DrawString(text.c_str(), -1, &f,
+                         Gdiplus::RectF(startX + dotD + gap, 0.0f, std::max(10.0f, static_cast<float>(w) - (startX + dotD + gap)), static_cast<float>(h)),
+                         &nearSf, &txtBr);
+        } else {
+            g.DrawString(text.c_str(), -1, &f, Gdiplus::RectF(0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)), &sf, &txtBr);
+        }
+    }
+
+    BitBlt(dis->hDC, rc.left, rc.top, w, h, memDc, 0, 0, SRCCOPY);
+    SelectObject(memDc, oldBmp);
+    DeleteObject(memBmp);
+    DeleteDC(memDc);
 }
 
 void PopulateRulesList(SettingsUiState* st) {
     if (!st || !st->lvRules || !st->ctx) return;
+    RebuildScopeTabs(st);
+
     st->updatingList = true;
     const int prevSel = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
     ListView_DeleteAllItems(st->lvRules);
+    st->displayedRuleIndices.clear();
 
     const auto& rules = st->ctx->config.rules;
+    const bool showAll = (st->activeScopeKey == L"__ALL__");
+
     for (size_t i = 0; i < rules.size(); ++i) {
         const auto& r = rules[i];
+        const std::wstring proc = ToLowerTrim(r.targetProcess);
+        if (!showAll && proc != st->activeScopeKey) {
+            continue;
+        }
+
+        const int row = static_cast<int>(st->displayedRuleIndices.size());
+        st->displayedRuleIndices.push_back(i);
+
         LVITEMW item = {};
         item.mask = LVIF_TEXT | LVIF_PARAM;
-        item.iItem = static_cast<int>(i);
+        item.iItem = row;
         item.lParam = static_cast<LPARAM>(i);
         item.pszText = const_cast<LPWSTR>(r.name.c_str());
         ListView_InsertItem(st->lvRules, &item);
 
         const std::wstring gestureTxt = RuleGestureDisplayText(r);
-        ListView_SetItemText(st->lvRules, static_cast<int>(i), 1, const_cast<LPWSTR>(gestureTxt.c_str()));
+        ListView_SetItemText(st->lvRules, row, 1, const_cast<LPWSTR>(gestureTxt.c_str()));
 
-        const std::wstring scopeTxt = r.targetProcess.empty() ? L"全局" : r.targetProcess;
-        ListView_SetItemText(st->lvRules, static_cast<int>(i), 2, const_cast<LPWSTR>(scopeTxt.c_str()));
+        std::wstring actionTxt = RuleActionDisplayText(r);
+        if (showAll && !proc.empty()) {
+            actionTxt += L"  [" + proc + L"]";
+        }
+        ListView_SetItemText(st->lvRules, row, 2, const_cast<LPWSTR>(actionTxt.c_str()));
 
-        const std::wstring actionTxt = RuleActionDisplayText(r);
-        ListView_SetItemText(st->lvRules, static_cast<int>(i), 3, const_cast<LPWSTR>(actionTxt.c_str()));
+        // Column 3 renders the interactive toggle switch via custom draw.
+        ListView_SetItemText(st->lvRules, row, 3, const_cast<LPWSTR>(L""));
 
-        ListView_SetCheckState(st->lvRules, static_cast<int>(i), r.enabled ? TRUE : FALSE);
+        // Left checkbox is used for batch selection (default unchecked).
+        ListView_SetCheckState(st->lvRules, row, FALSE);
     }
 
-    if (prevSel >= 0 && static_cast<size_t>(prevSel) < rules.size()) {
+    if (prevSel >= 0 && static_cast<size_t>(prevSel) < st->displayedRuleIndices.size()) {
         ListView_SetItemState(st->lvRules, prevSel, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
     }
     st->updatingList = false;
+    UpdateDeleteButtonLabel(st);
 }
 
 void SyncSensitivityCombo(SettingsUiState* st) {
@@ -1282,19 +2027,21 @@ LRESULT ApplyChannelRowCustomDraw(NMLVCUSTOMDRAW* cd, TriggerChannel ch) {
         cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
         switch (ch) {
         case TriggerChannel::Green:
-            cd->clrTextBk = RGB(220, 252, 231);
+            cd->clrTextBk = RGB(236, 253, 245);
             cd->clrText = RGB(20, 83, 45);
             break;
         case TriggerChannel::Yellow:
-            cd->clrTextBk = RGB(254, 243, 199);
+            cd->clrTextBk = RGB(255, 251, 235);
             cd->clrText = RGB(120, 53, 15);
             break;
         case TriggerChannel::Red:
-            cd->clrTextBk = RGB(254, 226, 226);
+            cd->clrTextBk = RGB(254, 242, 242);
             cd->clrText = RGB(127, 29, 29);
             break;
         case TriggerChannel::None:
-            return CDRF_DODEFAULT;
+            cd->clrTextBk = RGB(255, 255, 255);
+            cd->clrText = RGB(30, 41, 59);
+            break;
         }
         return (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT)
             ? (CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT)
@@ -1308,6 +2055,79 @@ bool OpenPresetsPickerDialog(AppContext* ctx, HWND parentHwnd);
 LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     SettingsUiState* st = g_settingsState;
     switch (msg) {
+    case WM_GETMINMAXINFO: {
+        auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+        const UINT dpi = st ? st->dpi : GetDpiForSystem();
+        mmi->ptMinTrackSize.x = Dpi(dpi, 900);
+        mmi->ptMinTrackSize.y = Dpi(dpi, 520);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps = {};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        const int w = std::max<int>(1, rc.right - rc.left);
+        const int h = std::max<int>(1, rc.bottom - rc.top);
+
+        HDC memDc = CreateCompatibleDC(hdc);
+        HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
+        HGDIOBJ oldBmp = SelectObject(memDc, memBmp);
+
+        {
+            Gdiplus::Graphics g(memDc);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.Clear(Gdiplus::Color(255, 243, 246, 250)); // Soft Fluent canvas #F3F6FA
+
+            if (st) {
+                const float sc = static_cast<float>(st->dpi) / 96.0f;
+                auto drawCard = [&](const RECT& cr) {
+                    if (cr.right <= cr.left || cr.bottom <= cr.top) return;
+                    Gdiplus::GraphicsPath p;
+                    AddRoundedRectPath(p,
+                                       static_cast<float>(cr.left), static_cast<float>(cr.top),
+                                       static_cast<float>(cr.right - cr.left) - 1.0f,
+                                       static_cast<float>(cr.bottom - cr.top) - 1.0f,
+                                       10.0f * sc);
+                    Gdiplus::SolidBrush fill(Gdiplus::Color(255, 255, 255, 255));
+                    Gdiplus::Pen border(Gdiplus::Color(255, 226, 232, 240), 1.0f);
+                    g.FillPath(&fill, &p);
+                    g.DrawPath(&border, &p);
+                };
+                drawCard(st->topCardRc);
+                drawCard(st->leftCardRc);
+            }
+        }
+
+        BitBlt(hdc, 0, 0, w, h, memDc, 0, 0, SRCCOPY);
+        SelectObject(memDc, oldBmp);
+        DeleteObject(memBmp);
+        DeleteDC(memDc);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC hdc = reinterpret_cast<HDC>(wParam);
+        HWND ctl = reinterpret_cast<HWND>(lParam);
+        SetBkMode(hdc, OPAQUE);
+        SetBkColor(hdc, RGB(255, 255, 255));
+        if (st && ctl == st->lblRulesHint) {
+            SetTextColor(hdc, RGB(100, 116, 139));
+        } else {
+            SetTextColor(hdc, RGB(51, 65, 85));
+        }
+        return reinterpret_cast<LRESULT>(st && st->bgCardBrush ? st->bgCardBrush : GetStockObject(WHITE_BRUSH));
+    }
+    case WM_DRAWITEM: {
+        const auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (dis && dis->CtlType == ODT_BUTTON && st) {
+            DrawModernSettingsButton(dis, st);
+            return TRUE;
+        }
+        break;
+    }
     case WM_SIZE:
         LayoutSettingsWindow(st, hwnd);
         return 0;
@@ -1318,28 +2138,31 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         const WORD code = HIWORD(wParam);
 
         if (id == IDC_CHK_ENABLED) {
-            ctx->config.enabled = (SendMessageW(st->chkEnabled, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->config.enabled = !ctx->config.enabled;
             SaveConfig(ctx->config);
+            InvalidateRect(st->chkEnabled, nullptr, FALSE);
             if (ctx->onConfigChanged) ctx->onConfigChanged(ctx);
             return 0;
         }
         if (id == IDC_CHK_TOAST) {
-            ctx->config.toastEnabled = (SendMessageW(st->chkToast, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->config.toastEnabled = !ctx->config.toastEnabled;
             SaveConfig(ctx->config);
+            InvalidateRect(st->chkToast, nullptr, FALSE);
             if (ctx->onConfigChanged) ctx->onConfigChanged(ctx);
             return 0;
         }
         if (id == IDC_CHK_AUTOSTART) {
-            const bool want = (SendMessageW(st->chkAutostart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            const bool want = !IsAutostartEnabled();
             if (!SetAutostartEnabled(want)) {
-                SendMessageW(st->chkAutostart, BM_SETCHECK, want ? BST_UNCHECKED : BST_CHECKED, 0);
                 MessageBoxW(hwnd, L"修改开机自启注册表项失败。", L"TouchKey", MB_OK | MB_ICONERROR);
             }
+            InvalidateRect(st->chkAutostart, nullptr, FALSE);
             return 0;
         }
         if (id == IDC_CHK_TRIGGER_BAR) {
-            ctx->config.triggerBarVisible = (SendMessageW(st->chkTriggerBar, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            ctx->config.triggerBarVisible = !ctx->config.triggerBarVisible;
             SaveConfig(ctx->config);
+            InvalidateRect(st->chkTriggerBar, nullptr, FALSE);
             if (ctx->onConfigChanged) ctx->onConfigChanged(ctx);
             return 0;
         }
@@ -1377,11 +2200,15 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             GestureRule draft;
             draft.id = ctx->config.nextRuleId;
             draft.enabled = true;
-            draft.fingerCount = 2;
+            draft.triggerChannel = TriggerChannel::Green;
+            draft.fingerCount = 1;
             draft.kind = GestureKind::BuiltinShape;
             draft.builtinShape = BuiltinShapeType::ShapeS;
             draft.actionType = ActionType::Hotkey;
             draft.hotkey.vk = 'Q';
+            if (st->activeScopeKey != L"__ALL__" && !st->activeScopeKey.empty()) {
+                draft.targetProcess = st->activeScopeKey;
+            }
             if (ShowRuleEditorModal(ctx, hwnd, false, -1, draft)) {
                 draft.id = ctx->config.nextRuleId++;
                 ctx->config.rules.push_back(std::move(draft));
@@ -1399,14 +2226,19 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         if (id == IDC_BTN_EDIT) {
-            const int sel = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
-            if (sel < 0 || static_cast<size_t>(sel) >= ctx->config.rules.size()) {
+            int row = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
+            if (row < 0) {
+                const auto checked = GetCheckedVisibleRows(st);
+                if (checked.size() == 1) row = checked[0];
+            }
+            size_t ruleIdx = 0;
+            if (!TryGetRuleIndexForRow(st, row, ruleIdx)) {
                 MessageBoxW(hwnd, L"请先在列表中选中一条规则。", L"TouchKey", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
-            GestureRule draft = ctx->config.rules[static_cast<size_t>(sel)];
-            if (ShowRuleEditorModal(ctx, hwnd, true, sel, draft)) {
-                ctx->config.rules[static_cast<size_t>(sel)] = std::move(draft);
+            GestureRule draft = ctx->config.rules[ruleIdx];
+            if (ShowRuleEditorModal(ctx, hwnd, true, static_cast<int>(ruleIdx), draft)) {
+                ctx->config.rules[ruleIdx] = std::move(draft);
                 SaveConfig(ctx->config);
                 PopulateRulesList(st);
                 if (ctx->onConfigChanged) ctx->onConfigChanged(ctx);
@@ -1414,14 +2246,47 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         if (id == IDC_BTN_DELETE) {
-            const int sel = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
-            if (sel < 0 || static_cast<size_t>(sel) >= ctx->config.rules.size()) {
-                MessageBoxW(hwnd, L"请先在列表中选中要删除的规则。", L"TouchKey", MB_OK | MB_ICONINFORMATION);
+            const auto checkedRows = GetCheckedVisibleRows(st);
+            if (!checkedRows.empty()) {
+                std::vector<size_t> toErase;
+                toErase.reserve(checkedRows.size());
+                for (int r : checkedRows) {
+                    size_t ruleIdx = 0;
+                    if (TryGetRuleIndexForRow(st, r, ruleIdx)) {
+                        toErase.push_back(ruleIdx);
+                    }
+                }
+                if (!toErase.empty()) {
+                    std::wstring msgText;
+                    if (toErase.size() == 1) {
+                        msgText = L"确定删除已勾选的规则“" + ctx->config.rules[toErase[0]].name + L"”吗？";
+                    } else {
+                        msgText = L"确定批量删除已勾选的 " + std::to_wstring(toErase.size()) + L" 条规则吗？";
+                    }
+                    if (MessageBoxW(hwnd, msgText.c_str(), L"确认删除", MB_YESNO | MB_ICONQUESTION) == IDYES) {
+                        std::sort(toErase.begin(), toErase.end(), std::greater<size_t>());
+                        for (size_t idx : toErase) {
+                            if (idx < ctx->config.rules.size()) {
+                                ctx->config.rules.erase(ctx->config.rules.begin() + static_cast<ptrdiff_t>(idx));
+                            }
+                        }
+                        SaveConfig(ctx->config);
+                        PopulateRulesList(st);
+                        if (ctx->onConfigChanged) ctx->onConfigChanged(ctx);
+                    }
+                }
                 return 0;
             }
-            const std::wstring msgText = L"确定删除规则“" + ctx->config.rules[static_cast<size_t>(sel)].name + L"”吗？";
+
+            const int row = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
+            size_t ruleIdx = 0;
+            if (!TryGetRuleIndexForRow(st, row, ruleIdx)) {
+                MessageBoxW(hwnd, L"请先勾选或选中要删除的规则（可在左侧复选框区域上下滑动批量勾选）。", L"TouchKey", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            const std::wstring msgText = L"确定删除规则“" + ctx->config.rules[ruleIdx].name + L"”吗？";
             if (MessageBoxW(hwnd, msgText.c_str(), L"确认删除", MB_YESNO | MB_ICONQUESTION) == IDYES) {
-                ctx->config.rules.erase(ctx->config.rules.begin() + sel);
+                ctx->config.rules.erase(ctx->config.rules.begin() + static_cast<ptrdiff_t>(ruleIdx));
                 SaveConfig(ctx->config);
                 PopulateRulesList(st);
                 if (ctx->onConfigChanged) ctx->onConfigChanged(ctx);
@@ -1429,16 +2294,20 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             return 0;
         }
         if (id == IDC_BTN_TEST) {
-            const int sel = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
-            if (sel < 0 || static_cast<size_t>(sel) >= ctx->config.rules.size()) {
+            int row = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
+            if (row < 0) {
+                const auto checked = GetCheckedVisibleRows(st);
+                if (checked.size() == 1) row = checked[0];
+            }
+            size_t ruleIdx = 0;
+            if (!TryGetRuleIndexForRow(st, row, ruleIdx)) {
                 MessageBoxW(hwnd, L"请先选中一条规则再测试动作。", L"TouchKey", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
-            const auto rule = ctx->config.rules[static_cast<size_t>(sel)];
+            const auto rule = ctx->config.rules[ruleIdx];
             std::wstring err;
             if (rule.actionType == ActionType::Hotkey || rule.actionType == ActionType::CloseWindow ||
                 rule.actionType == ActionType::MinimizeWindow || rule.actionType == ActionType::ToggleMaximize) {
-                // Brief toast reminder; target the settings window only if user tests keyboard? Better to minimize first!
                 if (rule.actionType == ActionType::CloseWindow) {
                     MessageBoxW(hwnd, L"“关闭前台窗口”动作在真实手势触发时会关闭当前活动窗口，这里不做误关演示。", L"提示", MB_OK | MB_ICONINFORMATION);
                     return 0;
@@ -1466,9 +2335,37 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
                 return CDRF_NOTIFYITEMDRAW;
             }
-            const size_t idx = static_cast<size_t>(cd->nmcd.dwItemSpec);
-            if (idx < st->ctx->config.rules.size()) {
-                return ApplyChannelRowCustomDraw(cd, st->ctx->config.rules[idx].triggerChannel);
+            const int row = static_cast<int>(cd->nmcd.dwItemSpec);
+            size_t ruleIdx = 0;
+            if (!TryGetRuleIndexForRow(st, row, ruleIdx)) {
+                return CDRF_DODEFAULT;
+            }
+            const auto& rule = st->ctx->config.rules[ruleIdx];
+            if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+                ApplyChannelRowCustomDraw(cd, rule.triggerChannel);
+                if (!rule.enabled) {
+                    cd->clrText = RGB(148, 163, 184);
+                }
+                return CDRF_NOTIFYSUBITEMDRAW | CDRF_NEWFONT;
+            }
+            if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                ApplyChannelRowCustomDraw(cd, rule.triggerChannel);
+                if (!rule.enabled) {
+                    cd->clrText = RGB(148, 163, 184);
+                }
+                if (cd->iSubItem == 3) {
+                    return CDRF_NOTIFYPOSTPAINT | CDRF_NEWFONT;
+                }
+                return CDRF_NEWFONT;
+            }
+            if (cd->nmcd.dwDrawStage == (CDDS_ITEMPOSTPAINT | CDDS_SUBITEM)) {
+                if (cd->iSubItem == 3) {
+                    RECT subRc = {};
+                    if (ListView_GetSubItemRect(st->lvRules, row, 3, LVIR_BOUNDS, &subRc)) {
+                        DrawRuleToggleSwitch(cd->nmcd.hdc, subRc, rule.enabled, st->dpi);
+                    }
+                }
+                return CDRF_DODEFAULT;
             }
             return CDRF_DODEFAULT;
         }
@@ -1476,17 +2373,31 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (hdr->idFrom == IDC_LV_RULES && hdr->code == LVN_ITEMCHANGED) {
             const auto* lv = reinterpret_cast<const NMLISTVIEW*>(lParam);
             if ((lv->uChanged & LVIF_STATE) && ((lv->uOldState ^ lv->uNewState) & LVIS_STATEIMAGEMASK)) {
-                const int idx = lv->iItem;
-                if (idx >= 0 && static_cast<size_t>(idx) < st->ctx->config.rules.size()) {
-                    const bool checked = ((lv->uNewState & LVIS_STATEIMAGEMASK) >> 12) == 2;
-                    st->ctx->config.rules[static_cast<size_t>(idx)].enabled = checked;
-                    SaveConfig(st->ctx->config);
-                    if (st->ctx->onConfigChanged) st->ctx->onConfigChanged(st->ctx);
+                UpdateDeleteButtonLabel(st);
+            }
+            return 0;
+        }
+        if (hdr->idFrom == IDC_LV_RULES && hdr->code == LVN_COLUMNCLICK) {
+            const auto* lv = reinterpret_cast<const NMLISTVIEW*>(lParam);
+            if (lv->iSubItem == 0) {
+                const int count = ListView_GetItemCount(st->lvRules);
+                if (count > 0) {
+                    const bool allChecked = (static_cast<int>(GetCheckedVisibleRows(st).size()) == count);
+                    st->updatingList = true;
+                    for (int i = 0; i < count; ++i) {
+                        ListView_SetCheckState(st->lvRules, i, allChecked ? FALSE : TRUE);
+                    }
+                    st->updatingList = false;
+                    UpdateDeleteButtonLabel(st);
                 }
             }
             return 0;
         }
         if (hdr->idFrom == IDC_LV_RULES && hdr->code == NM_DBLCLK) {
+            const auto* ia = reinterpret_cast<const NMITEMACTIVATE*>(lParam);
+            if (ia->iSubItem == 3 || ia->ptAction.x <= Dpi(st->dpi, 36)) {
+                return 0; // Ignore double-clicks on toggle switch or selection checkbox strip.
+            }
             PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_EDIT, BN_CLICKED), 0);
             return 0;
         }
@@ -1500,6 +2411,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
     case WM_DESTROY:
         if (st) {
             if (st->ctx) st->ctx->settingsHwnd = nullptr;
+            if (st->rowHeightImgList) { ImageList_Destroy(st->rowHeightImgList); st->rowHeightImgList = nullptr; }
+            if (st->bgCardBrush) { DeleteObject(st->bgCardBrush); st->bgCardBrush = nullptr; }
             if (st->font) { DeleteObject(st->font); st->font = nullptr; }
             if (st->fontBold) { DeleteObject(st->fontBold); st->fontBold = nullptr; }
             if (st->fontSmall) { DeleteObject(st->fontSmall); st->fontSmall = nullptr; }
@@ -1533,7 +2446,7 @@ void OpenSettingsWindow(AppContext* ctx) {
         wc.hInstance = ctx->hInstance;
         wc.hIcon = CreateAppTrayIcon(true);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hbrBackground = nullptr;
         wc.lpszClassName = kSettingsClass;
         RegisterClassExW(&wc);
 
@@ -1544,13 +2457,22 @@ void OpenSettingsWindow(AppContext* ctx) {
         dc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         dc.lpszClassName = kDiagCanvasClass;
         RegisterClassExW(&dc);
+
+        WNDCLASSEXW sc = {};
+        sc.cbSize = sizeof(sc);
+        sc.lpfnWndProc = ScopeTabsProc;
+        sc.hInstance = ctx->hInstance;
+        sc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+        sc.lpszClassName = kScopeTabsClass;
+        RegisterClassExW(&sc);
+
         classesRegistered = true;
     }
 
     const UINT dpi = GetDpiForSystem();
     auto S = [dpi](int v) { return Dpi(dpi, v); };
-    const int winW = S(1040);
-    const int winH = S(620);
+    const int winW = S(1080);
+    const int winH = S(660);
     const int posX = (GetSystemMetrics(SM_CXSCREEN) - winW) / 2;
     const int posY = (GetSystemMetrics(SM_CYSCREEN) - winH) / 2;
 
@@ -1560,30 +2482,36 @@ void OpenSettingsWindow(AppContext* ctx) {
     st->font = CreateUiFont(dpi, 10, FW_NORMAL);
     st->fontBold = CreateUiFont(dpi, 10, FW_SEMIBOLD);
     st->fontSmall = CreateUiFont(dpi, 9, FW_NORMAL);
+    st->bgCardBrush = CreateSolidBrush(RGB(255, 255, 255));
     g_settingsState = st;
 
     HWND hwnd = CreateWindowExW(
         0,
         kSettingsClass,
-        L"TouchKey · 触屏多指手势工具",
-        WS_OVERLAPPEDWINDOW,
+        L"TouchKey · 触屏手势工具",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         posX, posY, winW, winH,
         nullptr, nullptr, ctx->hInstance, nullptr);
     if (!hwnd) {
+        if (st->bgCardBrush) DeleteObject(st->bgCardBrush);
         delete st;
         g_settingsState = nullptr;
         return;
     }
     ctx->settingsHwnd = hwnd;
 
-    st->chkEnabled = CreateWindowExW(0, L"BUTTON", L"启用手势识别", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+    // Best-effort Windows 11 caption tint matching the Fluent canvas (#F3F6FA).
+    const COLORREF captionColor = RGB(243, 246, 250);
+    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &captionColor, sizeof(captionColor));
+
+    st->chkEnabled = CreateWindowExW(0, L"BUTTON", L"手势已启用", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                      0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_CHK_ENABLED), ctx->hInstance, nullptr);
-    st->chkToast = CreateWindowExW(0, L"BUTTON", L"触发轻提示", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                   0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_CHK_TOAST), ctx->hInstance, nullptr);
-    st->chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                       0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_CHK_AUTOSTART), ctx->hInstance, nullptr);
-    st->chkTriggerBar = CreateWindowExW(0, L"BUTTON", L"悬浮条", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+    st->chkTriggerBar = CreateWindowExW(0, L"BUTTON", L"悬浮条", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                         0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_CHK_TRIGGER_BAR), ctx->hInstance, nullptr);
+    st->chkToast = CreateWindowExW(0, L"BUTTON", L"轻提示", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                   0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_CHK_TOAST), ctx->hInstance, nullptr);
+    st->chkAutostart = CreateWindowExW(0, L"BUTTON", L"开机自启", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+                                       0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_CHK_AUTOSTART), ctx->hInstance, nullptr);
 
     st->lblSens = CreateWindowExW(0, L"STATIC", L"灵敏度:", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
                                   0, 0, 10, 10, hwnd, nullptr, ctx->hInstance, nullptr);
@@ -1593,57 +2521,70 @@ void OpenSettingsWindow(AppContext* ctx) {
     SendMessageW(st->cmbSens, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"标准 (0.72)"));
     SendMessageW(st->cmbSens, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"严格 (0.80)"));
 
-    st->btnElevate = CreateWindowExW(0, L"BUTTON", ctx->isElevated ? L"已获管理员权限" : L"以管理员重启",
-                                     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    st->btnElevate = CreateWindowExW(0, L"BUTTON", ctx->isElevated ? L"已获管理员" : L"以管理员重启",
+                                     WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                      0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_ELEVATE), ctx->hInstance, nullptr);
     EnableWindow(st->btnElevate, !ctx->isElevated);
 
     st->btnCheatSheet = CreateWindowExW(0, L"BUTTON", L"悬浮说明",
-                                        WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                        WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                         0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_CHEATSHEET), ctx->hInstance, nullptr);
-    st->btnTouchSettings = CreateWindowExW(0, L"BUTTON", L"系统手势提示...",
-                                           WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    st->btnTouchSettings = CreateWindowExW(0, L"BUTTON", L"系统手势",
+                                           WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                            0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_TOUCH_SETTINGS), ctx->hInstance, nullptr);
     st->btnExit = CreateWindowExW(0, L"BUTTON", L"退出",
-                                  WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+                                  WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                   0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EXIT), ctx->hInstance, nullptr);
 
-    st->lvRules = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                                  WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+    st->scopeTabsHwnd = CreateWindowExW(0, kScopeTabsClass, L"", WS_CHILD | WS_VISIBLE,
+                                        0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_SCOPE_TABS), ctx->hInstance, nullptr);
+    st->lblRulesHint = CreateWindowExW(0, L"STATIC",
+                                       L"提示：左侧复选框支持上下滑动批量勾选（点表头全选）；右侧开关支持点按或左右滑动启停",
+                                       WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                                       0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_LBL_RULES_HINT), ctx->hInstance, nullptr);
+
+    st->lvRules = CreateWindowExW(0, WC_LISTVIEWW, L"",
+                                  WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                   0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_LV_RULES), ctx->hInstance, nullptr);
     ListView_SetExtendedListViewStyle(st->lvRules, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER);
+    st->rowHeightImgList = ImageList_Create(1, S(36), ILC_COLOR32, 1, 1);
+    if (st->rowHeightImgList) {
+        ListView_SetImageList(st->lvRules, st->rowHeightImgList, LVSIL_SMALL);
+    }
+    SetWindowSubclass(st->lvRules, RulesListSubclassProc, 1, reinterpret_cast<DWORD_PTR>(st));
 
     LVCOLUMNW col = {};
     col.mask = LVCF_TEXT | LVCF_WIDTH;
     col.cx = 120;
-    col.pszText = const_cast<LPWSTR>(L"规则名称");
+    col.pszText = const_cast<LPWSTR>(L"选择 / 规则名称");
     ListView_InsertColumn(st->lvRules, 0, &col);
     col.pszText = const_cast<LPWSTR>(L"指法与手势");
     ListView_InsertColumn(st->lvRules, 1, &col);
-    col.pszText = const_cast<LPWSTR>(L"生效范围");
-    ListView_InsertColumn(st->lvRules, 2, &col);
     col.pszText = const_cast<LPWSTR>(L"触发动作");
+    ListView_InsertColumn(st->lvRules, 2, &col);
+    col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+    col.fmt = LVCFMT_CENTER;
+    col.pszText = const_cast<LPWSTR>(L"启用");
     ListView_InsertColumn(st->lvRules, 3, &col);
 
-    st->btnAdd = CreateWindowExW(0, L"BUTTON", L"+ 新建规则", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    st->btnAdd = CreateWindowExW(0, L"BUTTON", L"+ 新建规则", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                  0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_ADD), ctx->hInstance, nullptr);
-    st->btnAddMobile = CreateWindowExW(0, L"BUTTON", L"+ 常用手势包", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    st->btnAddMobile = CreateWindowExW(0, L"BUTTON", L"+ 常用手势包", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                        0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_ADD_MOBILE), ctx->hInstance, nullptr);
-    st->btnEdit = CreateWindowExW(0, L"BUTTON", L"编辑", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    st->btnEdit = CreateWindowExW(0, L"BUTTON", L"编辑", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                   0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_EDIT), ctx->hInstance, nullptr);
-    st->btnDelete = CreateWindowExW(0, L"BUTTON", L"删除", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    st->btnDelete = CreateWindowExW(0, L"BUTTON", L"删除", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                     0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_DELETE), ctx->hInstance, nullptr);
-    st->btnTest = CreateWindowExW(0, L"BUTTON", L"测试动作", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+    st->btnTest = CreateWindowExW(0, L"BUTTON", L"测试动作", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                   0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_TEST), ctx->hInstance, nullptr);
 
     st->diagCanvas = CreateWindowExW(0, kDiagCanvasClass, L"", WS_CHILD | WS_VISIBLE,
                                      0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_DIAG_CANVAS), ctx->hInstance, nullptr);
 
-    for (HWND h : {st->chkEnabled, st->chkToast, st->chkAutostart, st->chkTriggerBar, st->lblSens, st->cmbSens,
-                   st->btnElevate, st->btnCheatSheet, st->btnTouchSettings, st->btnExit, st->lvRules, st->btnAddMobile, st->btnEdit, st->btnDelete, st->btnTest}) {
+    for (HWND h : {st->lblSens, st->cmbSens, st->lvRules}) {
         ApplyFont(h, st->font);
     }
-    ApplyFont(st->btnAdd, st->fontBold);
+    ApplyFont(st->lblRulesHint, st->fontSmall);
 
     LayoutSettingsWindow(st, hwnd);
     RefreshSettingsControls(ctx);
@@ -1654,10 +2595,11 @@ void OpenSettingsWindow(AppContext* ctx) {
 
 void RefreshSettingsControls(AppContext* ctx) {
     if (!g_settingsState || !ctx) return;
-    SendMessageW(g_settingsState->chkEnabled, BM_SETCHECK, ctx->config.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_settingsState->chkToast, BM_SETCHECK, ctx->config.toastEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_settingsState->chkAutostart, BM_SETCHECK, IsAutostartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_settingsState->chkTriggerBar, BM_SETCHECK, ctx->config.triggerBarVisible ? BST_CHECKED : BST_UNCHECKED, 0);
+    for (HWND h : {g_settingsState->chkEnabled, g_settingsState->chkTriggerBar,
+                   g_settingsState->chkToast, g_settingsState->chkAutostart,
+                   g_settingsState->btnElevate}) {
+        if (h) InvalidateRect(h, nullptr, FALSE);
+    }
     SyncSensitivityCombo(g_settingsState);
     PopulateRulesList(g_settingsState);
     RefreshDiagnosticCanvas(ctx);
