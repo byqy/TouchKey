@@ -18,6 +18,7 @@ constexpr UINT WM_TK_TRAY = WM_APP + 10;
 constexpr UINT WM_TK_SHOW_SETTINGS = WM_APP + 11;
 constexpr UINT WM_TK_TOAST_HIDE = WM_APP + 12;
 constexpr UINT WM_TK_TOGGLE_CHEATSHEET = WM_APP + 14;
+constexpr UINT WM_TK_RESTORE_TINT_HITTEST = WM_APP + 15;
 
 struct AppContext {
     HINSTANCE hInstance = nullptr;
@@ -30,6 +31,8 @@ struct AppContext {
     MultiTouchStrokeTracker tracker;
     MultiTouchStrokeTracker channelTracker;
     ContinuousArrowController arrowController;
+    TapDisambiguator tapDisambiguator;
+    int arrowActiveFingers = 0;
     bool arrowModeSuppressesRelease = false;
     float holdOriginPxX = 0.0f;
     bool holdHintVisible = false;

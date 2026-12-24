@@ -57,7 +57,12 @@ int ScoreVirtualTouchpadWindow(const VirtualTouchpadWindowInfo& info);
 using CheatSheetToggleFn = void(*)();
 void SetCheatSheetToggleHandler(CheatSheetToggleFn fn);
 
+using MouseClickFinishFn = void(*)();
+void SetMouseClickFinishHandler(MouseClickFinishFn fn);
+
+bool IsMouseClickAction(ActionType actionType);
 bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstring& outError);
-bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError);
+bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError,
+                   const POINT* clickScreenPt = nullptr);
 
 } // namespace touchkey

@@ -17,6 +17,8 @@
 #include <sddl.h>
 #include <shellapi.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -29,6 +31,7 @@ constexpr wchar_t kHostWindowClass[] = L"TouchKey_Host_MessageWindow";
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\TouchKey_SingleInstance_Mutex";
 constexpr UINT_PTR kWatchdogTimerId = 100;
 constexpr UINT_PTR kArrowRepeatTimerId = 101;
+constexpr UINT_PTR kTapFlushTimerId = 102;
 
 enum {
     IDM_OPEN_SETTINGS = 3001,
@@ -52,9 +55,13 @@ UINT g_msgTaskbarCreated = 0;
 uint64_t g_lastTriggeredRuleId = 0;
 uint64_t g_lastTriggeredTickMs = 0;
 constexpr uint64_t kRuleCooldownMs = 350;
+constexpr uint64_t kMouseClickCooldownMs = 80;
 bool g_hasContinuousToast = false;
 DirectionType g_lastContinuousToastDir = DirectionType::Right;
 uint64_t g_lastContinuousToastMs = 0;
+int g_mouseClickInFlight = 0;
+HWND g_pendingTapFgHwnd = nullptr;
+std::wstring g_pendingTapFgExe;
 
 std::wstring BuildTrayTip(const AppContext& ctx) {
     return ctx.config.enabled ? L"TouchKey · 触屏手势（运行中）" : L"TouchKey · 触屏手势（已暂停）";
@@ -110,9 +117,12 @@ void ShowHubQuickMenu(int screenX, int screenY) {
 void ReleaseActiveTriggerChannel() {
     if (g_ctx.hostHwnd) {
         KillTimer(g_ctx.hostHwnd, kArrowRepeatTimerId);
+        KillTimer(g_ctx.hostHwnd, kTapFlushTimerId);
     }
     CancelTriggerBarColorHold();
     g_ctx.arrowController.Reset();
+    g_ctx.tapDisambiguator.Reset();
+    g_ctx.arrowActiveFingers = 0;
     g_ctx.arrowModeSuppressesRelease = false;
     g_hasContinuousToast = false;
     g_ctx.holdHintVisible = false;
@@ -133,6 +143,60 @@ void DispatchContinuousArrowStep(AppContext* ctx,
 void ProcessCompletedStroke(AppContext* ctx, const CompletedStroke& stroke,
                             HWND overrideFgHwnd, const std::wstring& overrideFgExe);
 
+void FlushPendingTap(AppContext* ctx) {
+    if (!ctx) return;
+    CompletedStroke pendingTap;
+    if (ctx->tapDisambiguator.FlushPending(pendingTap)) {
+        if (ctx->hostHwnd) {
+            KillTimer(ctx->hostHwnd, kTapFlushTimerId);
+        }
+        ProcessCompletedStroke(ctx, pendingTap, g_pendingTapFgHwnd, g_pendingTapFgExe);
+    }
+}
+
+void HandleCompletedStrokeWithTapSupport(AppContext* ctx,
+                                         const CompletedStroke& stroke,
+                                         HWND overrideFgHwnd,
+                                         const std::wstring& overrideFgExe) {
+    if (!ctx) return;
+    if (ctx->globalRulesPausedByEditor) {
+        ProcessCompletedStroke(ctx, stroke, overrideFgHwnd, overrideFgExe);
+        return;
+    }
+
+    if (!stroke.isTap) {
+        FlushPendingTap(ctx);
+        ProcessCompletedStroke(ctx, stroke, overrideFgHwnd, overrideFgExe);
+        return;
+    }
+
+    HWND fgHwnd = overrideFgHwnd ? overrideFgHwnd : GetForegroundWindow();
+    std::wstring fgExe = !overrideFgExe.empty() ? overrideFgExe : GetProcessExeLowerFromHwnd(fgHwnd);
+    DWORD fgPid = 0;
+    if (fgHwnd) GetWindowThreadProcessId(fgHwnd, &fgPid);
+    if ((fgHwnd == nullptr || fgPid == GetCurrentProcessId()) && ctx->lastRealFgHwnd && IsWindow(ctx->lastRealFgHwnd)) {
+        fgHwnd = ctx->lastRealFgHwnd;
+        fgExe = ctx->lastRealFgExe;
+    }
+
+    const bool waitForDouble = HasMatchingTapRuleKind(ctx->config.rules, stroke.triggerChannel,
+                                                      stroke.fingerCount, GestureKind::DoubleTap, fgExe);
+    const auto resolved = ctx->tapDisambiguator.SubmitTap(stroke, GetTickCount64(), waitForDouble);
+    if (ctx->tapDisambiguator.HasPending()) {
+        g_pendingTapFgHwnd = fgHwnd;
+        g_pendingTapFgExe = fgExe;
+        if (ctx->hostHwnd) {
+            SetTimer(ctx->hostHwnd, kTapFlushTimerId, 30, nullptr);
+        }
+    } else if (ctx->hostHwnd) {
+        KillTimer(ctx->hostHwnd, kTapFlushTimerId);
+    }
+
+    for (const auto& s : resolved) {
+        ProcessCompletedStroke(ctx, s, fgHwnd, fgExe);
+    }
+}
+
 void OnTriggerBarChannelHoldStart(TriggerChannel ch, float originScreenX) {
     if (g_ctx.globalRulesPausedByEditor ||
         !g_ctx.config.enabled ||
@@ -148,6 +212,8 @@ void OnTriggerBarChannelHoldStart(TriggerChannel ch, float originScreenX) {
     g_ctx.holdHintVisible = false;
     g_ctx.lastChannelFrameMs = GetTickCount64();
     g_ctx.arrowController.Reset();
+    g_ctx.tapDisambiguator.Reset();
+    g_ctx.arrowActiveFingers = 0;
     g_ctx.arrowModeSuppressesRelease = false;
     g_hasContinuousToast = false;
 
@@ -190,39 +256,49 @@ void OnTriggerBarChannelDrawFrame(const TouchFrame& drawingFrame) {
     const uint64_t nowMs = drawingFrame.timestampMs;
     g_ctx.lastChannelFrameMs = nowMs;
 
-    if (drawingFrame.contacts.size() >= 2 && !g_ctx.arrowModeSuppressesRelease) {
-        g_ctx.arrowController.Reset();
-    }
-
     CompletedStroke completed;
     const bool finished = g_ctx.channelTracker.PushFrame(drawingFrame, completed);
     UpdateTriggerBarLiveTrail(g_ctx.channelTracker.LiveCentroidStroke(), drawingFrame.aspectRatio);
 
-    if (!finished &&
-        g_ctx.channelTracker.IsActive() &&
-        g_ctx.channelTracker.PeakFingerCount() == 1 &&
-        !g_ctx.channelTracker.LiveCentroidStroke().empty() &&
-        HasAnyArrowDirectionRule(g_ctx.config.rules, g_ctx.activeChannel, 1, g_ctx.lastRealFgExe)) {
-        const ContinuousArrowEvent ev = g_ctx.arrowController.OnPoint(
-            g_ctx.channelTracker.LiveCentroidStroke().back(), nowMs);
-        if (ev.engaged) {
-            g_ctx.arrowModeSuppressesRelease = true;
+    const int peakFingers = g_ctx.channelTracker.PeakFingerCount();
+    const int curFingers = static_cast<int>(drawingFrame.contacts.size());
+    if (!finished && g_ctx.channelTracker.IsActive()) {
+        if (peakFingers != g_ctx.arrowActiveFingers) {
+            if (!g_ctx.arrowModeSuppressesRelease) {
+                g_ctx.arrowController.Reset();
+                g_ctx.arrowActiveFingers = peakFingers;
+            }
         }
-        if (ev.fireNow) {
-            DispatchContinuousArrowStep(&g_ctx, g_ctx.activeChannel, 1,
-                                        ev.direction, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
+        if ((peakFingers == 1 || peakFingers == 2) &&
+            curFingers == peakFingers &&
+            !g_ctx.channelTracker.LiveCentroidStroke().empty()) {
+            const auto masks = CollectContinuousDirectionMasks(
+                g_ctx.config.rules, g_ctx.activeChannel, peakFingers, g_ctx.lastRealFgExe);
+            if (masks.allowedMask != 0) {
+                const ContinuousArrowEvent ev = g_ctx.arrowController.OnPoint(
+                    g_ctx.channelTracker.LiveCentroidStroke().back(), nowMs,
+                    masks.allowedMask, masks.singleDirOnlyMask);
+                if (ev.engaged) {
+                    g_ctx.arrowModeSuppressesRelease = true;
+                }
+                if (ev.fireNow) {
+                    DispatchContinuousArrowStep(&g_ctx, g_ctx.activeChannel, peakFingers,
+                                                ev.direction, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
+                }
+            }
         }
     }
 
     if (finished) {
         const bool wasArrowMode = g_ctx.arrowModeSuppressesRelease;
         g_ctx.arrowController.Reset();
+        g_ctx.arrowActiveFingers = 0;
         g_ctx.arrowModeSuppressesRelease = false;
         g_hasContinuousToast = false;
         ClearTriggerBarLiveTrail();
         if (!wasArrowMode) {
             completed.triggerChannel = g_ctx.activeChannel;
-            ProcessCompletedStroke(&g_ctx, completed, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
+            HandleCompletedStrokeWithTapSupport(&g_ctx, completed, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
         }
     }
 }
@@ -240,6 +316,7 @@ void OnTriggerBarChannelHoldEnd() {
     const std::wstring savedExe = g_ctx.lastRealFgExe;
     const bool wasArrowMode = g_ctx.arrowModeSuppressesRelease;
     g_ctx.arrowController.Reset();
+    g_ctx.arrowActiveFingers = 0;
     g_ctx.arrowModeSuppressesRelease = false;
     g_hasContinuousToast = false;
     g_ctx.holdHintVisible = false;
@@ -249,8 +326,9 @@ void OnTriggerBarChannelHoldEnd() {
     SetTriggerBarActiveChannel(TriggerChannel::None, g_ctx.config, L"", false);
     if (finished && !wasArrowMode) {
         completed.triggerChannel = releasedCh;
-        ProcessCompletedStroke(&g_ctx, completed, savedHwnd, savedExe);
+        HandleCompletedStrokeWithTapSupport(&g_ctx, completed, savedHwnd, savedExe);
     }
+    FlushPendingTap(&g_ctx);
 }
 
 void DispatchContinuousArrowStep(AppContext* ctx,
@@ -342,17 +420,45 @@ void ProcessCompletedStroke(AppContext* ctx, const CompletedStroke& stroke, HWND
     if (res.matched && res.ruleIndex >= 0 && static_cast<size_t>(res.ruleIndex) < ctx->config.rules.size()) {
         const auto& rule = ctx->config.rules[static_cast<size_t>(res.ruleIndex)];
         const uint64_t nowMs = GetTickCount64();
+        const uint64_t cooldownMs = IsMouseClickAction(rule.actionType) ? kMouseClickCooldownMs : kRuleCooldownMs;
         if (rule.id == g_lastTriggeredRuleId && nowMs >= g_lastTriggeredTickMs &&
-            (nowMs - g_lastTriggeredTickMs) < kRuleCooldownMs) {
-            LogLine(L"防抖忽略 350ms 内重复触发 [" + rule.name + L"]");
+            (nowMs - g_lastTriggeredTickMs) < cooldownMs) {
+            LogLine(L"防抖忽略短时重复触发 [" + rule.name + L"]");
             RefreshDiagnosticCanvas(ctx);
             return;
         }
         g_lastTriggeredRuleId = rule.id;
         g_lastTriggeredTickMs = nowMs;
 
+        POINT clickPt = {};
+        const POINT* clickPtPtr = nullptr;
+        const bool isMouseAct = IsMouseClickAction(rule.actionType);
+        if (isMouseAct && !stroke.points.empty()) {
+            const int sw = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+            const int sh = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+            const float aspect = (stroke.screenAspect > 0.1f)
+                ? stroke.screenAspect
+                : (static_cast<float>(sw) / static_cast<float>(sh));
+            const float nx = std::clamp(stroke.points.back().x / aspect, 0.0f, 1.0f);
+            const float ny = std::clamp(stroke.points.back().y, 0.0f, 1.0f);
+            clickPt.x = std::clamp(static_cast<int>(std::lround(nx * static_cast<float>(sw))), 0, sw - 1);
+            clickPt.y = std::clamp(static_cast<int>(std::lround(ny * static_cast<float>(sh))), 0, sh - 1);
+            clickPtPtr = &clickPt;
+        }
+
+        if (isMouseAct) {
+            ++g_mouseClickInFlight;
+            SetTriggerBarTintClickThrough(true);
+        }
+
         std::wstring err;
-        const bool ok = ExecuteAction(rule, fgHwnd, err);
+        const bool ok = ExecuteAction(rule, fgHwnd, err, clickPtPtr);
+        if (isMouseAct && !ok) {
+            if (g_mouseClickInFlight > 0) --g_mouseClickInFlight;
+            if (g_mouseClickInFlight == 0) {
+                SetTriggerBarTintClickThrough(false);
+            }
+        }
         const std::wstring toastText = rule.name + L"  →  " + RuleActionDisplayText(rule);
         if (ok) {
             ctx->lastDiagnosticText = L"命中: " + toastText;
@@ -439,7 +545,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     }
                 } else {
                     if (finished) {
-                        ProcessCompletedStroke(&g_ctx, completed);
+                        HandleCompletedStrokeWithTapSupport(&g_ctx, completed, nullptr, L"");
                     } else {
                         RefreshDiagnosticCanvas(&g_ctx);
                     }
@@ -450,18 +556,33 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     }
     case WM_TIMER: {
         if (wParam == kArrowRepeatTimerId) {
+            const int peakFingers = g_ctx.channelTracker.PeakFingerCount();
             if (g_ctx.activeChannel != TriggerChannel::None &&
                 g_ctx.channelTracker.IsActive() &&
-                g_ctx.channelTracker.PeakFingerCount() == 1 &&
-                HasAnyArrowDirectionRule(g_ctx.config.rules, g_ctx.activeChannel, 1, g_ctx.lastRealFgExe)) {
-                const ContinuousArrowEvent ev = g_ctx.arrowController.OnTick(GetTickCount64());
-                if (ev.engaged) {
-                    g_ctx.arrowModeSuppressesRelease = true;
+                (peakFingers == 1 || peakFingers == 2)) {
+                const auto masks = CollectContinuousDirectionMasks(
+                    g_ctx.config.rules, g_ctx.activeChannel, peakFingers, g_ctx.lastRealFgExe);
+                if (masks.allowedMask != 0) {
+                    const ContinuousArrowEvent ev = g_ctx.arrowController.OnTick(
+                        GetTickCount64(), masks.allowedMask, masks.singleDirOnlyMask);
+                    if (ev.engaged) {
+                        g_ctx.arrowModeSuppressesRelease = true;
+                    }
+                    if (ev.fireNow) {
+                        DispatchContinuousArrowStep(&g_ctx, g_ctx.activeChannel, peakFingers,
+                                                    ev.direction, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
+                    }
                 }
-                if (ev.fireNow) {
-                    DispatchContinuousArrowStep(&g_ctx, g_ctx.activeChannel, 1,
-                                                ev.direction, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
-                }
+            }
+            return 0;
+        }
+        if (wParam == kTapFlushTimerId) {
+            CompletedStroke resolvedTap;
+            if (g_ctx.tapDisambiguator.PollTimeout(GetTickCount64(), resolvedTap)) {
+                KillTimer(hwnd, kTapFlushTimerId);
+                ProcessCompletedStroke(&g_ctx, resolvedTap, g_pendingTapFgHwnd, g_pendingTapFgExe);
+            } else if (!g_ctx.tapDisambiguator.HasPending()) {
+                KillTimer(hwnd, kTapFlushTimerId);
             }
             return 0;
         }
@@ -512,6 +633,15 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             g_lastCheatSheetFg = fg;
         }
         ToggleCheatSheetOverlay(g_ctx.config, g_lastCheatSheetFg);
+        return 0;
+    }
+    case WM_TK_RESTORE_TINT_HITTEST: {
+        if (g_mouseClickInFlight > 0) {
+            --g_mouseClickInFlight;
+        }
+        if (g_mouseClickInFlight == 0) {
+            SetTriggerBarTintClickThrough(false);
+        }
         return 0;
     }
     case WM_COMMAND: {
@@ -575,6 +705,7 @@ LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     case WM_DESTROY:
         KillTimer(hwnd, kWatchdogTimerId);
         KillTimer(hwnd, kArrowRepeatTimerId);
+        KillTimer(hwnd, kTapFlushTimerId);
         RemoveTrayIcon(hwnd);
         DestroyTriggerBar();
         DestroyCheatSheetOverlay();
@@ -741,6 +872,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int) {
     SetCheatSheetToggleHandler([]() {
         if (g_ctx.hostHwnd) {
             PostMessageW(g_ctx.hostHwnd, WM_TK_TOGGLE_CHEATSHEET, 0, 0);
+        }
+    });
+    SetMouseClickFinishHandler([]() {
+        if (g_ctx.hostHwnd) {
+            PostMessageW(g_ctx.hostHwnd, WM_TK_RESTORE_TINT_HITTEST, 0, 0);
         }
     });
     g_iconOn = CreateAppTrayIcon(true);

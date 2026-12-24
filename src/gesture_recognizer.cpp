@@ -31,6 +31,11 @@ constexpr float kHighStraightness = 0.85f;
 constexpr float kTemplate2DAspectThreshold = 0.20f;
 constexpr float kCandidate2DAspectThreshold = 0.18f;
 
+constexpr float kTapMaxExcursion = 0.028f;
+constexpr float kTapMaxSpreadDelta = 0.022f;
+constexpr uint64_t kTapMaxDurationMs = 300;
+constexpr float kDoubleTapMaxDist = 0.085f;
+
 float Distance(const Point2D& a, const Point2D& b) {
     const float dx = a.x - b.x;
     const float dy = a.y - b.y;
@@ -67,6 +72,17 @@ Point2D ComputeContactCentroid(const std::vector<TouchContact>& contacts) {
         static_cast<float>(sx / static_cast<double>(contacts.size())),
         static_cast<float>(sy / static_cast<double>(contacts.size()))
     };
+}
+
+float ComputeContactSpread(const std::vector<TouchContact>& contacts, const Point2D& centroid) {
+    if (contacts.size() < 2) {
+        return 0.0f;
+    }
+    double sum = 0.0;
+    for (const auto& c : contacts) {
+        sum += static_cast<double>(Distance({c.x, c.y}, centroid));
+    }
+    return static_cast<float>(sum / static_cast<double>(contacts.size()));
 }
 
 std::vector<Point2D> ResamplePoints(const std::vector<Point2D>& input, int n) {
@@ -672,14 +688,42 @@ bool ClassifyDirection(const std::vector<Point2D>& stroke,
         return false;
     }
 
-    const float adx = std::fabs(dx);
-    const float ady = std::fabs(dy);
-    if (adx >= 2.0f * ady) {
-        outDir = (dx < 0.0f) ? DirectionType::Left : DirectionType::Right;
+    const float angleDeg = std::atan2(dy, dx) * (180.0f / kPi);
+    const float absDeg = std::fabs(angleDeg);
+
+    // 8-direction angular sectors with a 4-degree deadzone buffer between cardinal and diagonal:
+    // Cardinal: +/-24 deg around 0 / 90 / 180 / -90 deg
+    // Diagonal: +/-17 deg around +/-45 / +/-135 deg (28..62 deg and 118..152 deg)
+    if (absDeg <= 24.0f) {
+        outDir = DirectionType::Right;
         return true;
     }
-    if (ady >= 2.0f * adx) {
-        outDir = (dy < 0.0f) ? DirectionType::Up : DirectionType::Down;
+    if (absDeg >= 156.0f) {
+        outDir = DirectionType::Left;
+        return true;
+    }
+    if (angleDeg >= 66.0f && angleDeg <= 114.0f) {
+        outDir = DirectionType::Down;
+        return true;
+    }
+    if (angleDeg <= -66.0f && angleDeg >= -114.0f) {
+        outDir = DirectionType::Up;
+        return true;
+    }
+    if (angleDeg >= 28.0f && angleDeg <= 62.0f) {
+        outDir = DirectionType::DownRight;
+        return true;
+    }
+    if (angleDeg >= 118.0f && angleDeg <= 152.0f) {
+        outDir = DirectionType::DownLeft;
+        return true;
+    }
+    if (angleDeg <= -28.0f && angleDeg >= -62.0f) {
+        outDir = DirectionType::UpRight;
+        return true;
+    }
+    if (angleDeg <= -118.0f && angleDeg >= -152.0f) {
+        outDir = DirectionType::UpLeft;
         return true;
     }
     return false;
@@ -711,6 +755,10 @@ std::wstring DirectionDisplayName(DirectionType dir) {
     case DirectionType::Down: return L"下滑";
     case DirectionType::Left: return L"左滑";
     case DirectionType::Right: return L"右滑";
+    case DirectionType::UpLeft: return L"左上滑 (↖)";
+    case DirectionType::UpRight: return L"右上滑 (↗)";
+    case DirectionType::DownLeft: return L"左下滑 (↙)";
+    case DirectionType::DownRight: return L"右下滑 (↘)";
     }
     return L"未知方向";
 }
@@ -734,11 +782,13 @@ std::wstring BuiltinShapeDisplayName(BuiltinShapeType shape, bool reversed) {
     return L"未知图形";
 }
 
-std::wstring RuleGestureDisplayText(const GestureRule& rule) {
+std::wstring RuleGestureDisplayText(const GestureRule& rule, bool includeChannelBadge) {
     std::wostringstream oss;
-    const std::wstring badge = TriggerChannelShortBadge(rule.triggerChannel);
-    if (!badge.empty()) {
-        oss << badge << L" ";
+    if (includeChannelBadge) {
+        const std::wstring badge = TriggerChannelShortBadge(rule.triggerChannel);
+        if (!badge.empty()) {
+            oss << badge << L" ";
+        }
     }
     oss << rule.fingerCount << L"指 ";
     switch (rule.kind) {
@@ -750,6 +800,12 @@ std::wstring RuleGestureDisplayText(const GestureRule& rule) {
         break;
     case GestureKind::CustomShape:
         oss << L"自定义图形";
+        break;
+    case GestureKind::Tap:
+        oss << L"单击";
+        break;
+    case GestureKind::DoubleTap:
+        oss << L"双击";
         break;
     }
     return oss.str();
@@ -764,6 +820,8 @@ void MultiTouchStrokeTracker::Reset() {
     lastFrameMs_ = 0;
     lastSignificantMoveMs_ = 0;
     freezeStartMs_ = 0;
+    startSpread_ = 0.0f;
+    maxSpreadDelta_ = 0.0f;
     stroke_.clear();
     strokeTimestamps_.clear();
     lastContacts_.clear();
@@ -800,15 +858,45 @@ bool MultiTouchStrokeTracker::EmitIfValid(uint64_t liftTimestampMs, CompletedStr
                               pathLen >= kMinStrokePathLen);
 
     if (validMulti || validSingle) {
+        outCompleted = {};
         outCompleted.fingerCount = peakFingerCount_;
         outCompleted.durationMs = duration;
         outCompleted.endHoldMs = endHoldMs;
         outCompleted.screenAspect = screenAspect_;
+        outCompleted.isTap = false;
+        outCompleted.tapCount = 0;
         outCompleted.points = std::move(stroke_);
+        Reset();
+        return true;
+    }
+
+    // Check for clean tap (tiny excursion, short duration, no pinch spread change).
+    const bool tapFingerEligible = (peakFingerCount_ >= 2) ||
+                                   (peakFingerCount_ == 1 && allowSingleFingerAnywhere_);
+    if (tapFingerEligible && !stroke_.empty() && pathLen < kMinStrokePathLen &&
+        duration <= kTapMaxDurationMs && maxSpreadDelta_ <= kTapMaxSpreadDelta) {
+        float maxMove = 0.0f;
+        const Point2D& origin = stroke_.front();
+        for (const auto& p : stroke_) {
+            const float d = Distance(origin, p);
+            if (d > maxMove) maxMove = d;
+        }
+        if (maxMove <= kTapMaxExcursion) {
+            outCompleted = {};
+            outCompleted.fingerCount = peakFingerCount_;
+            outCompleted.durationMs = duration;
+            outCompleted.endHoldMs = endHoldMs;
+            outCompleted.screenAspect = screenAspect_;
+            outCompleted.isTap = true;
+            outCompleted.tapCount = 1;
+            outCompleted.points = {stroke_.back()};
+            Reset();
+            return true;
+        }
     }
 
     Reset();
-    return validMulti || validSingle;
+    return false;
 }
 
 bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke& outCompleted) {
@@ -832,6 +920,8 @@ bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke
         startTimeMs_ = frame.timestampMs;
         lastFrameMs_ = frame.timestampMs;
         lastSignificantMoveMs_ = frame.timestampMs;
+        startSpread_ = ComputeContactSpread(frame.contacts, centroid);
+        maxSpreadDelta_ = 0.0f;
         stroke_.clear();
         strokeTimestamps_.clear();
 
@@ -855,6 +945,8 @@ bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke
         }
         startTimeMs_ = frame.timestampMs;
         lastSignificantMoveMs_ = frame.timestampMs;
+        startSpread_ = ComputeContactSpread(frame.contacts, centroid);
+        maxSpreadDelta_ = 0.0f;
         stroke_.clear();
         strokeTimestamps_.clear();
         stroke_.push_back(centroid);
@@ -879,6 +971,13 @@ bool MultiTouchStrokeTracker::PushFrame(const TouchFrame& frame, CompletedStroke
     }
 
     if (!frozen_) {
+        if (peakFingerCount_ >= 2) {
+            const float spread = ComputeContactSpread(frame.contacts, centroid);
+            const float delta = std::fabs(spread - startSpread_);
+            if (delta > maxSpreadDelta_) {
+                maxSpreadDelta_ = delta;
+            }
+        }
         if (peakFingerCount_ == 1) {
             if (!allowSingleFingerAnywhere_) {
                 return false;
@@ -938,7 +1037,59 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
     const std::wstring chBadge = TriggerChannelShortBadge(stroke.triggerChannel);
     const std::wstring chPrefix = chBadge.empty() ? L"" : (chBadge + L" ");
 
-    if (fingerCount < minFingers || points.size() < 2) {
+    if (fingerCount < minFingers || points.empty()) {
+        result.detectedLabel = chPrefix + std::to_wstring(fingerCount) + L"指 操作过短";
+        return result;
+    }
+
+    const std::wstring fgLower = ToLowerAscii(foregroundExeLower);
+
+    if (stroke.isTap) {
+        const GestureKind targetTapKind = (stroke.tapCount >= 2) ? GestureKind::DoubleTap : GestureKind::Tap;
+        auto matchTapRules = [&](bool appSpecificTier, int& bestIdx, std::wstring& bestLabel) {
+            bestIdx = -1;
+            bestLabel.clear();
+            for (size_t i = 0; i < rules.size(); ++i) {
+                const auto& rule = rules[i];
+                if (!rule.enabled || rule.fingerCount != fingerCount ||
+                    rule.triggerChannel != stroke.triggerChannel ||
+                    rule.kind != targetTapKind) {
+                    continue;
+                }
+                const bool isAppRule = !rule.targetProcess.empty();
+                if (isAppRule != appSpecificTier) {
+                    continue;
+                }
+                if (isAppRule && ToLowerAscii(rule.targetProcess) != fgLower) {
+                    continue;
+                }
+                bestIdx = static_cast<int>(i);
+                bestLabel = RuleGestureDisplayText(rule);
+                return;
+            }
+        };
+
+        int bestIdx = -1;
+        std::wstring bestLabel;
+        matchTapRules(true, bestIdx, bestLabel);
+        if (bestIdx < 0) {
+            matchTapRules(false, bestIdx, bestLabel);
+        }
+        if (bestIdx >= 0) {
+            result.matched = true;
+            result.ruleIndex = bestIdx;
+            result.score = 1.0f;
+            result.detectedLabel = bestLabel;
+            return result;
+        }
+        result.score = 1.0f;
+        result.detectedLabel = chPrefix + std::to_wstring(fingerCount) + L"指 " +
+                               (targetTapKind == GestureKind::DoubleTap ? L"双击" : L"单击") +
+                               L" - 未匹配规则";
+        return result;
+    }
+
+    if (points.size() < 2) {
         result.detectedLabel = chPrefix + std::to_wstring(fingerCount) + L"指 操作过短";
         return result;
     }
@@ -956,7 +1107,6 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
 
     const std::vector<Point2D> candidateNorm = NormalizeTemplate(points);
     const float candidateAspect = ComputeAspectRatio(points);
-    const std::wstring fgLower = ToLowerAscii(foregroundExeLower);
 
     // Track best matching rule in two priority tiers: app-specific first, then global.
     auto matchRules = [&](bool appSpecificTier, int& bestIdx, float& bestScore, std::wstring& bestLabel) {
@@ -1114,17 +1264,30 @@ constexpr uint64_t kArrowHoldRepeatDelayMs = 240;
 constexpr uint64_t kArrowHoldRepeatIntervalMs = 85;
 
 bool TryClassifyCardinal(float dx, float dy, DirectionType& outDir) {
-    const float adx = std::fabs(dx);
-    const float ady = std::fabs(dy);
-    if (adx >= 2.0f * ady) {
-        outDir = (dx < 0.0f) ? DirectionType::Left : DirectionType::Right;
+    const float angleDeg = std::atan2(dy, dx) * (180.0f / kPi);
+    const float absDeg = std::fabs(angleDeg);
+    if (absDeg <= 24.0f) {
+        outDir = DirectionType::Right;
         return true;
     }
-    if (ady >= 2.0f * adx) {
-        outDir = (dy < 0.0f) ? DirectionType::Up : DirectionType::Down;
+    if (absDeg >= 156.0f) {
+        outDir = DirectionType::Left;
+        return true;
+    }
+    if (angleDeg >= 66.0f && angleDeg <= 114.0f) {
+        outDir = DirectionType::Down;
+        return true;
+    }
+    if (angleDeg <= -66.0f && angleDeg >= -114.0f) {
+        outDir = DirectionType::Up;
         return true;
     }
     return false;
+}
+
+uint8_t CardinalBit(DirectionType dir) {
+    const int idx = static_cast<int>(dir);
+    return (idx >= 0 && idx < 4) ? static_cast<uint8_t>(1u << idx) : 0u;
 }
 
 } // namespace
@@ -1132,6 +1295,7 @@ bool TryClassifyCardinal(float dx, float dy, DirectionType& outDir) {
 void ContinuousArrowController::Reset() {
     hasStart_ = false;
     engaged_ = false;
+    lockedSingleDir_ = false;
     startPt_ = {};
     lastPt_ = {};
     anchorPt_ = {};
@@ -1142,7 +1306,10 @@ void ContinuousArrowController::Reset() {
     lastDir_ = DirectionType::Right;
 }
 
-ContinuousArrowEvent ContinuousArrowController::OnPoint(const Point2D& pt, uint64_t nowMs) {
+ContinuousArrowEvent ContinuousArrowController::OnPoint(const Point2D& pt,
+                                                        uint64_t nowMs,
+                                                        uint8_t allowedDirMask,
+                                                        uint8_t singleDirOnlyMask) {
     ContinuousArrowEvent ev;
     if (!hasStart_) {
         hasStart_ = true;
@@ -1172,8 +1339,11 @@ ContinuousArrowEvent ContinuousArrowController::OnPoint(const Point2D& pt, uint6
             pathLen_ > 1e-6f) {
             const float straightness = netDist / pathLen_;
             DirectionType dir = DirectionType::Right;
-            if (straightness >= kArrowMinDragStraightness && TryClassifyCardinal(dx, dy, dir)) {
+            if (straightness >= kArrowMinDragStraightness &&
+                TryClassifyCardinal(dx, dy, dir) &&
+                (allowedDirMask & CardinalBit(dir)) != 0) {
                 engaged_ = true;
+                lockedSingleDir_ = (singleDirOnlyMask & CardinalBit(dir)) != 0;
                 lastDir_ = dir;
                 anchorPt_ = pt;
                 lastPt_ = pt;
@@ -1188,10 +1358,41 @@ ContinuousArrowEvent ContinuousArrowController::OnPoint(const Point2D& pt, uint6
         return ev;
     }
 
-    // Already engaged: emit a step whenever finger crosses kArrowStepDist along dominant axis.
+    // Already engaged.
     ev.engaged = true;
     const float dx = pt.x - anchorPt_.x;
     const float dy = pt.y - anchorPt_.y;
+
+    if (lockedSingleDir_) {
+        // Single-direction repeat mode (e.g. Backspace / Delete):
+        // only fire when continuing forward along lastDir_; never flip to opposite or perpendicular axis.
+        float forwardProgress = 0.0f;
+        switch (lastDir_) {
+        case DirectionType::Left: forwardProgress = -dx; break;
+        case DirectionType::Right: forwardProgress = dx; break;
+        case DirectionType::Up: forwardProgress = -dy; break;
+        case DirectionType::Down: forwardProgress = dy; break;
+        default: break;
+        }
+        if (forwardProgress < kArrowStepDist) {
+            return ev;
+        }
+        switch (lastDir_) {
+        case DirectionType::Left: anchorPt_.x -= kArrowStepDist; anchorPt_.y = pt.y; break;
+        case DirectionType::Right: anchorPt_.x += kArrowStepDist; anchorPt_.y = pt.y; break;
+        case DirectionType::Up: anchorPt_.y -= kArrowStepDist; anchorPt_.x = pt.x; break;
+        case DirectionType::Down: anchorPt_.y += kArrowStepDist; anchorPt_.x = pt.x; break;
+        default: break;
+        }
+        lastPt_ = pt;
+        lastMoveMs_ = nowMs;
+        lastFireMs_ = nowMs;
+        ev.fireNow = true;
+        ev.direction = lastDir_;
+        return ev;
+    }
+
+    // 4-way arrow scrubbing mode: emit a step whenever finger crosses kArrowStepDist along dominant axis.
     const float adx = std::fabs(dx);
     const float ady = std::fabs(dy);
     if (std::max(adx, ady) < kArrowStepDist) {
@@ -1217,7 +1418,9 @@ ContinuousArrowEvent ContinuousArrowController::OnPoint(const Point2D& pt, uint6
     return ev;
 }
 
-ContinuousArrowEvent ContinuousArrowController::OnTick(uint64_t nowMs) {
+ContinuousArrowEvent ContinuousArrowController::OnTick(uint64_t nowMs,
+                                                       uint8_t allowedDirMask,
+                                                       uint8_t singleDirOnlyMask) {
     ContinuousArrowEvent ev;
     if (!hasStart_) {
         return ev;
@@ -1232,8 +1435,10 @@ ContinuousArrowEvent ContinuousArrowController::OnTick(uint64_t nowMs) {
             DirectionType dir = DirectionType::Right;
             if (netDist >= kArrowEngageHoldDist &&
                 straightness >= kArrowMinEngageStraightness &&
-                TryClassifyCardinal(dx, dy, dir)) {
+                TryClassifyCardinal(dx, dy, dir) &&
+                (allowedDirMask & CardinalBit(dir)) != 0) {
                 engaged_ = true;
+                lockedSingleDir_ = (singleDirOnlyMask & CardinalBit(dir)) != 0;
                 lastDir_ = dir;
                 anchorPt_ = lastPt_;
                 lastFireMs_ = nowMs;
@@ -1259,8 +1464,47 @@ bool IsArrowDirectionRule(const GestureRule& rule) {
     if (!rule.enabled || rule.kind != GestureKind::Direction || rule.actionType != ActionType::Hotkey) {
         return false;
     }
+    const int d = static_cast<int>(rule.direction);
+    if (d < 0 || d >= 4) {
+        return false;
+    }
     const uint16_t vk = rule.hotkey.vk;
     return (vk == 0x25 || vk == 0x26 || vk == 0x27 || vk == 0x28); // VK_LEFT/UP/RIGHT/DOWN
+}
+
+bool IsSingleAxisRepeatDirectionRule(const GestureRule& rule) {
+    if (!rule.enabled || rule.kind != GestureKind::Direction || rule.actionType != ActionType::Hotkey) {
+        return false;
+    }
+    const int d = static_cast<int>(rule.direction);
+    if (d < 0 || d >= 4) {
+        return false;
+    }
+    const uint16_t vk = rule.hotkey.vk;
+    return (vk == 0x08 || vk == 0x2E); // VK_BACK / VK_DELETE
+}
+
+bool IsContinuousDirectionRule(const GestureRule& rule) {
+    return IsArrowDirectionRule(rule) || IsSingleAxisRepeatDirectionRule(rule);
+}
+
+ContinuousDirectionMasks CollectContinuousDirectionMasks(const std::vector<GestureRule>& rules,
+                                                         TriggerChannel channel,
+                                                         int fingerCount,
+                                                         const std::wstring& foregroundExeLower) {
+    ContinuousDirectionMasks masks;
+    for (int d = 0; d < 4; ++d) {
+        const auto dir = static_cast<DirectionType>(d);
+        const int idx = FindMatchingArrowDirectionRule(rules, channel, fingerCount, dir, foregroundExeLower);
+        if (idx >= 0 && static_cast<size_t>(idx) < rules.size()) {
+            const uint8_t bit = static_cast<uint8_t>(1u << d);
+            masks.allowedMask |= bit;
+            if (IsSingleAxisRepeatDirectionRule(rules[static_cast<size_t>(idx)])) {
+                masks.singleDirOnlyMask |= bit;
+            }
+        }
+    }
+    return masks;
 }
 
 int FindMatchingArrowDirectionRule(const std::vector<GestureRule>& rules,
@@ -1272,7 +1516,7 @@ int FindMatchingArrowDirectionRule(const std::vector<GestureRule>& rules,
     auto findInTier = [&](bool appSpecificTier) -> int {
         for (size_t i = 0; i < rules.size(); ++i) {
             const auto& r = rules[i];
-            if (!IsArrowDirectionRule(r) || r.triggerChannel != channel ||
+            if (!IsContinuousDirectionRule(r) || r.triggerChannel != channel ||
                 r.fingerCount != fingerCount || r.direction != dir) {
                 continue;
             }
@@ -1296,9 +1540,18 @@ bool HasAnyArrowDirectionRule(const std::vector<GestureRule>& rules,
                               TriggerChannel channel,
                               int fingerCount,
                               const std::wstring& foregroundExeLower) {
+    return CollectContinuousDirectionMasks(rules, channel, fingerCount, foregroundExeLower).allowedMask != 0;
+}
+
+bool HasMatchingTapRuleKind(const std::vector<GestureRule>& rules,
+                            TriggerChannel channel,
+                            int fingerCount,
+                            GestureKind tapKind,
+                            const std::wstring& foregroundExeLower) {
     const std::wstring fgLower = ToLowerAscii(foregroundExeLower);
     for (const auto& r : rules) {
-        if (!IsArrowDirectionRule(r) || r.triggerChannel != channel || r.fingerCount != fingerCount) {
+        if (!r.enabled || r.triggerChannel != channel ||
+            r.fingerCount != fingerCount || r.kind != tapKind) {
             continue;
         }
         if (!r.targetProcess.empty() && ToLowerAscii(r.targetProcess) != fgLower) {
@@ -1307,6 +1560,79 @@ bool HasAnyArrowDirectionRule(const std::vector<GestureRule>& rules,
         return true;
     }
     return false;
+}
+
+void TapDisambiguator::Reset() {
+    hasPending_ = false;
+    pendingTimeMs_ = 0;
+    pendingExpireMs_ = 0;
+    pending_ = {};
+}
+
+std::vector<CompletedStroke> TapDisambiguator::SubmitTap(const CompletedStroke& tapStroke,
+                                                         uint64_t nowMs,
+                                                         bool waitForDoubleTap) {
+    std::vector<CompletedStroke> out;
+    if (!tapStroke.isTap) {
+        return out;
+    }
+
+    if (hasPending_) {
+        const bool sameCtx = (pending_.triggerChannel == tapStroke.triggerChannel &&
+                              pending_.fingerCount == tapStroke.fingerCount);
+        const bool withinTime = (nowMs >= pendingTimeMs_ && (nowMs - pendingTimeMs_) <= kDoubleTapWindowMs);
+        bool withinDist = true;
+        if (!pending_.points.empty() && !tapStroke.points.empty()) {
+            withinDist = Distance(pending_.points.front(), tapStroke.points.front()) <= kDoubleTapMaxDist;
+        }
+
+        if (sameCtx && withinTime && withinDist && waitForDoubleTap) {
+            CompletedStroke dbl = tapStroke;
+            dbl.isTap = true;
+            dbl.tapCount = 2;
+            Reset();
+            out.push_back(std::move(dbl));
+            return out;
+        }
+
+        // Flush previous unrelated/expired pending single tap first.
+        out.push_back(std::move(pending_));
+        Reset();
+    }
+
+    if (!waitForDoubleTap) {
+        CompletedStroke single = tapStroke;
+        single.isTap = true;
+        single.tapCount = 1;
+        out.push_back(std::move(single));
+        return out;
+    }
+
+    pending_ = tapStroke;
+    pending_.isTap = true;
+    pending_.tapCount = 1;
+    pendingTimeMs_ = nowMs;
+    pendingExpireMs_ = nowMs + kDoubleTapWindowMs;
+    hasPending_ = true;
+    return out;
+}
+
+bool TapDisambiguator::PollTimeout(uint64_t nowMs, CompletedStroke& outResolved) {
+    if (!hasPending_ || nowMs < pendingExpireMs_) {
+        return false;
+    }
+    outResolved = std::move(pending_);
+    Reset();
+    return true;
+}
+
+bool TapDisambiguator::FlushPending(CompletedStroke& outResolved) {
+    if (!hasPending_) {
+        return false;
+    }
+    outResolved = std::move(pending_);
+    Reset();
+    return true;
 }
 
 bool UpdateJoystickHintState(bool currentlyVisible,

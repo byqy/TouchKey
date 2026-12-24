@@ -494,10 +494,10 @@ void RenderChannelHintOverlay(TriggerChannel ch,
     const int overflowCount = std::max(0, static_cast<int>(entries.size()) - shownCount);
     const int rows = std::max(1, (shownCount == 0) ? 2 : ((shownCount + cols - 1) / cols));
 
-    const float colW = twoCol ? (300.0f * sc) : (328.0f * sc);
+    const float colW = twoCol ? (356.0f * sc) : (396.0f * sc);
     const float extraOverflowH = (overflowCount > 0) ? (22.0f * sc) : 0.0f;
     const int width = std::min(static_cast<int>(std::ceil(padX * 2.0f + colW * static_cast<float>(cols) + (twoCol ? colGap : 0.0f))),
-                               static_cast<int>(sw * 0.78f));
+                               static_cast<int>(sw * 0.88f));
     const int height = std::min(static_cast<int>(std::ceil(headerH + static_cast<float>(rows) * rowH + extraOverflowH + 18.0f * sc)),
                                 static_cast<int>(sh * 0.84f));
     const float actualColW = (static_cast<float>(width) - padX * 2.0f - (twoCol ? colGap : 0.0f)) / static_cast<float>(cols);
@@ -599,12 +599,33 @@ void RenderChannelHintOverlay(TriggerChannel ch,
                          Gdiplus::RectF(padX, bodyTop, static_cast<float>(width) - padX * 2.0f, rowH * 2.0f),
                          &wrapSf, &emptyBrush);
         } else {
-            const float pillW = std::min(118.0f * sc, actualColW * 0.40f);
+            // Measure max gesture & rule name widths so all three sub-columns align cleanly across every row.
+            float maxGestureW = 0.0f;
+            float maxNameW = 0.0f;
+            for (int i = 0; i < shownCount; ++i) {
+                const auto& e = entries[static_cast<size_t>(i)];
+                Gdiplus::RectF gb;
+                g.MeasureString(e.gestureText.c_str(), -1, &badgeFont, Gdiplus::PointF(0, 0), &gb);
+                if (gb.Width > maxGestureW) maxGestureW = gb.Width;
+                Gdiplus::RectF nb;
+                g.MeasureString(e.nameText.c_str(), -1, &rowFont, Gdiplus::PointF(0, 0), &nb);
+                if (nb.Width > maxNameW) maxNameW = nb.Width;
+            }
+
+            const float gap1 = 10.0f * sc;
+            const float gap2 = 10.0f * sc;
+            const float pillW = std::clamp(maxGestureW + 18.0f * sc, 82.0f * sc, actualColW * 0.36f);
+            const float remainAfterPill = std::max(60.0f * sc, actualColW - pillW - gap1 - gap2);
+            const float nameW = std::clamp(maxNameW + 4.0f * sc, 72.0f * sc, remainAfterPill * 0.52f);
+            const float actionW = std::max(36.0f * sc, actualColW - pillW - gap1 - nameW - gap2);
             const float pillH = 22.0f * sc;
+
             Gdiplus::SolidBrush pillFill(ChannelGdiColor(ch, 88));
             Gdiplus::Pen pillBorder(ChannelGdiColor(ch, 165), 1.0f);
             Gdiplus::SolidBrush pillText(Gdiplus::Color(255, 248, 250, 252));
-            Gdiplus::SolidBrush descText(Gdiplus::Color(255, 226, 232, 240));
+            Gdiplus::SolidBrush nameText(Gdiplus::Color(255, 241, 245, 249));
+            Gdiplus::SolidBrush actText(Gdiplus::Color(255, 148, 163, 184));
+            Gdiplus::SolidBrush rowAltBg(Gdiplus::Color(14, 255, 255, 255));
 
             for (int i = 0; i < shownCount; ++i) {
                 const auto& e = entries[static_cast<size_t>(i)];
@@ -613,6 +634,14 @@ void RenderChannelHintOverlay(TriggerChannel ch,
                 const float rx = padX + static_cast<float>(col) * (actualColW + colGap);
                 const float ry = bodyTop + static_cast<float>(row) * rowH;
 
+                if (row % 2 == 1) {
+                    Gdiplus::GraphicsPath* altBgPath = CreateRoundedRectPath(
+                        rx - 4.0f * sc, ry + 2.0f * sc, actualColW + 8.0f * sc, rowH - 4.0f * sc, 6.0f * sc);
+                    g.FillPath(&rowAltBg, altBgPath);
+                    delete altBgPath;
+                }
+
+                // Column 1: Gesture pill (left-aligned inside pill so finger counts line up vertically)
                 const float py = ry + (rowH - pillH) * 0.5f;
                 Gdiplus::GraphicsPath* pill = CreateRoundedRectPath(rx, py, pillW, pillH, 7.0f * sc);
                 g.FillPath(&pillFill, pill);
@@ -620,14 +649,20 @@ void RenderChannelHintOverlay(TriggerChannel ch,
                 delete pill;
 
                 g.DrawString(e.gestureText.c_str(), -1, &badgeFont,
-                             Gdiplus::RectF(rx + 4.0f * sc, py, pillW - 8.0f * sc, pillH),
-                             &centerSf, &pillText);
+                             Gdiplus::RectF(rx + 8.0f * sc, py, pillW - 12.0f * sc, pillH),
+                             &leftSf, &pillText);
 
-                const float descX = rx + pillW + 8.0f * sc;
-                const std::wstring desc = e.nameText + L" · " + e.actionText;
-                g.DrawString(desc.c_str(), -1, &rowFont,
-                             Gdiplus::RectF(descX, ry, std::max(20.0f, rx + actualColW - descX), rowH),
-                             &leftSf, &descText);
+                // Column 2: Rule name (fixed X alignment)
+                const float nameX = rx + pillW + gap1;
+                g.DrawString(e.nameText.c_str(), -1, &rowFont,
+                             Gdiplus::RectF(nameX, ry, nameW, rowH),
+                             &leftSf, &nameText);
+
+                // Column 3: Action / Hotkey (fixed X alignment)
+                const float actX = nameX + nameW + gap2;
+                g.DrawString(e.actionText.c_str(), -1, &rowFont,
+                             Gdiplus::RectF(actX, ry, actionW, rowH),
+                             &leftSf, &actText);
             }
 
             if (twoCol) {
@@ -1257,6 +1292,7 @@ void SetTriggerBarActiveChannel(TriggerChannel ch,
     const int sh = ScreenH();
 
     if (ch == TriggerChannel::None) {
+        SetTriggerBarTintClickThrough(false);
         ClearTriggerBarLiveTrail();
         if (g_tintHwnd) ShowWindow(g_tintHwnd, SW_HIDE);
         if (g_trailHwnd) ShowWindow(g_trailHwnd, SW_HIDE);
@@ -1267,6 +1303,7 @@ void SetTriggerBarActiveChannel(TriggerChannel ch,
         return;
     }
 
+    SetTriggerBarTintClickThrough(false);
     ClearTriggerBarLiveTrail();
 
     if (g_tintHwnd) {
@@ -1379,6 +1416,19 @@ void ClearTriggerBarLiveTrail() {
         InvalidateRect(g_trailHwnd, &g_lastTrailBounds, FALSE);
     }
     g_hasTrailBounds = false;
+}
+
+void SetTriggerBarTintClickThrough(bool clickThrough) {
+    if (!g_tintHwnd) {
+        return;
+    }
+    const LONG_PTR ex = GetWindowLongPtrW(g_tintHwnd, GWL_EXSTYLE);
+    const LONG_PTR next = clickThrough ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+    if (next != ex) {
+        SetWindowLongPtrW(g_tintHwnd, GWL_EXSTYLE, next);
+        SetWindowPos(g_tintHwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
 }
 
 } // namespace touchkey

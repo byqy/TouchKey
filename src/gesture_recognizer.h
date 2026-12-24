@@ -26,7 +26,10 @@ struct TouchFrame {
 enum class GestureKind {
     Direction = 0,
     BuiltinShape = 1,
-    CustomShape = 2
+    CustomShape = 2,
+    // 3 was legacy EdgeNavigation (removed in v1.1, skipped on JSON load)
+    Tap = 4,
+    DoubleTap = 5
 };
 
 enum class TriggerChannel {
@@ -40,8 +43,14 @@ enum class DirectionType {
     Up = 0,
     Down = 1,
     Left = 2,
-    Right = 3
+    Right = 3,
+    UpLeft = 4,
+    UpRight = 5,
+    DownLeft = 6,
+    DownRight = 7
 };
+
+constexpr int kDirectionCount = 8;
 
 enum class BuiltinShapeType {
     ShapeS = 0,
@@ -75,8 +84,14 @@ enum class ActionType {
     ToggleTouchKeyboard = 4,
     RunCommand = 5,
     ToggleCheatSheet = 6,
-    ToggleVirtualTouchpad = 7
+    ToggleVirtualTouchpad = 7,
+    MouseLeftClick = 8,
+    MouseLeftDoubleClick = 9,
+    MouseRightClick = 10,
+    MouseRightDoubleClick = 11
 };
+
+constexpr int kActionTypeCount = 12;
 
 struct GestureRule {
     uint64_t id = 0;
@@ -102,6 +117,8 @@ struct CompletedStroke {
     uint64_t endHoldMs = 0;
     float screenAspect = 1.0f;
     TriggerChannel triggerChannel = TriggerChannel::None;
+    bool isTap = false;
+    int tapCount = 0; // 1 = single tap, 2 = double tap
     std::vector<Point2D> points;
 };
 
@@ -139,6 +156,8 @@ private:
     uint64_t lastFrameMs_ = 0;
     uint64_t lastSignificantMoveMs_ = 0;
     uint64_t freezeStartMs_ = 0;
+    float startSpread_ = 0.0f;
+    float maxSpreadDelta_ = 0.0f;
     std::vector<Point2D> stroke_;
     std::vector<uint64_t> strokeTimestamps_;
     std::vector<TouchContact> lastContacts_;
@@ -167,7 +186,7 @@ std::wstring TriggerChannelDisplayName(TriggerChannel ch);
 std::wstring TriggerChannelShortBadge(TriggerChannel ch);
 std::wstring DirectionDisplayName(DirectionType dir);
 std::wstring BuiltinShapeDisplayName(BuiltinShapeType shape, bool reversed = false);
-std::wstring RuleGestureDisplayText(const GestureRule& rule);
+std::wstring RuleGestureDisplayText(const GestureRule& rule, bool includeChannelBadge = true);
 
 struct ContinuousArrowEvent {
     bool engaged = false;
@@ -178,13 +197,19 @@ struct ContinuousArrowEvent {
 class ContinuousArrowController {
 public:
     void Reset();
-    ContinuousArrowEvent OnPoint(const Point2D& pt, uint64_t nowMs);
-    ContinuousArrowEvent OnTick(uint64_t nowMs);
+    ContinuousArrowEvent OnPoint(const Point2D& pt,
+                                 uint64_t nowMs,
+                                 uint8_t allowedDirMask = 0x0F,
+                                 uint8_t singleDirOnlyMask = 0x00);
+    ContinuousArrowEvent OnTick(uint64_t nowMs,
+                                uint8_t allowedDirMask = 0x0F,
+                                uint8_t singleDirOnlyMask = 0x00);
     bool IsEngaged() const { return engaged_; }
 
 private:
     bool hasStart_ = false;
     bool engaged_ = false;
+    bool lockedSingleDir_ = false;
     Point2D startPt_{};
     Point2D lastPt_{};
     Point2D anchorPt_{};
@@ -195,7 +220,18 @@ private:
     DirectionType lastDir_ = DirectionType::Right;
 };
 
+struct ContinuousDirectionMasks {
+    uint8_t allowedMask = 0;       // bits 0..3 for Up/Down/Left/Right
+    uint8_t singleDirOnlyMask = 0; // bits 0..3 for single-direction repeat (Backspace/Delete)
+};
+
 bool IsArrowDirectionRule(const GestureRule& rule);
+bool IsSingleAxisRepeatDirectionRule(const GestureRule& rule);
+bool IsContinuousDirectionRule(const GestureRule& rule);
+ContinuousDirectionMasks CollectContinuousDirectionMasks(const std::vector<GestureRule>& rules,
+                                                         TriggerChannel channel,
+                                                         int fingerCount,
+                                                         const std::wstring& foregroundExeLower);
 int FindMatchingArrowDirectionRule(const std::vector<GestureRule>& rules,
                                    TriggerChannel channel,
                                    int fingerCount,
@@ -205,6 +241,35 @@ bool HasAnyArrowDirectionRule(const std::vector<GestureRule>& rules,
                               TriggerChannel channel,
                               int fingerCount,
                               const std::wstring& foregroundExeLower);
+
+bool HasMatchingTapRuleKind(const std::vector<GestureRule>& rules,
+                            TriggerChannel channel,
+                            int fingerCount,
+                            GestureKind tapKind,
+                            const std::wstring& foregroundExeLower);
+
+class TapDisambiguator {
+public:
+    static constexpr uint64_t kDoubleTapWindowMs = 280;
+
+    void Reset();
+    bool HasPending() const { return hasPending_; }
+    uint64_t PendingExpireMs() const { return pendingExpireMs_; }
+
+    // Submit a newly completed single tap. May output 0, 1, or 2 resolved tap strokes (e.g. flushing an
+    // older unrelated pending tap before emitting or buffering the new one).
+    std::vector<CompletedStroke> SubmitTap(const CompletedStroke& tapStroke,
+                                           uint64_t nowMs,
+                                           bool waitForDoubleTap);
+    bool PollTimeout(uint64_t nowMs, CompletedStroke& outResolved);
+    bool FlushPending(CompletedStroke& outResolved);
+
+private:
+    bool hasPending_ = false;
+    uint64_t pendingTimeMs_ = 0;
+    uint64_t pendingExpireMs_ = 0;
+    CompletedStroke pending_{};
+};
 bool UpdateJoystickHintState(bool currentlyVisible,
                              float dxPx,
                              float showThreshPx,

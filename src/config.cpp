@@ -423,6 +423,8 @@ bool ParseRuleObject(JsonParser& p, GestureRule& outRule, bool& outSkipLegacyRul
             if (rawKind == 3) {
                 // Legacy EdgeNavigation rule removed in v1.1; skip silently on load.
                 outSkipLegacyRule = true;
+            } else if (rawKind == 4 || rawKind == 5) {
+                outRule.kind = static_cast<GestureKind>(rawKind);
             } else {
                 const int kv = std::clamp(rawKind, 0, 2);
                 outRule.kind = static_cast<GestureKind>(kv);
@@ -430,7 +432,7 @@ bool ParseRuleObject(JsonParser& p, GestureRule& outRule, bool& outSkipLegacyRul
         } else if (key == "direction") {
             double v = 0.0;
             if (!p.ParseNumber(v)) return false;
-            const int dv = std::clamp(static_cast<int>(std::llround(v)), 0, 3);
+            const int dv = std::clamp(static_cast<int>(std::llround(v)), 0, kDirectionCount - 1);
             outRule.direction = static_cast<DirectionType>(dv);
         } else if (key == "builtinShape") {
             double v = 0.0;
@@ -453,7 +455,7 @@ bool ParseRuleObject(JsonParser& p, GestureRule& outRule, bool& outSkipLegacyRul
         } else if (key == "actionType") {
             double v = 0.0;
             if (!p.ParseNumber(v)) return false;
-            const int av = std::clamp(static_cast<int>(std::llround(v)), 0, 7);
+            const int av = std::clamp(static_cast<int>(std::llround(v)), 0, kActionTypeCount - 1);
             outRule.actionType = static_cast<ActionType>(av);
         } else if (key == "hotkey") {
             if (!ParseHotkeyObject(p, outRule.hotkey)) return false;

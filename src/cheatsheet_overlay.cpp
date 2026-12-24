@@ -76,7 +76,7 @@ std::vector<CheatSheetEntry> CollectActiveCheatSheetEntries(
         }
 
         CheatSheetEntry entry;
-        entry.gestureText = RuleGestureDisplayText(r);
+        entry.gestureText = RuleGestureDisplayText(r, true);
         entry.nameText = r.name;
         entry.actionText = RuleActionDisplayText(r);
         entry.appSpecific = isAppRule;
@@ -133,7 +133,7 @@ std::vector<CheatSheetEntry> CollectChannelCheatSheetEntries(
         }
 
         CheatSheetEntry entry;
-        entry.gestureText = RuleGestureDisplayText(r);
+        entry.gestureText = RuleGestureDisplayText(r, false);
         entry.nameText = r.name;
         entry.actionText = RuleActionDisplayText(r);
         entry.appSpecific = isAppRule;
@@ -314,15 +314,19 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                          Gdiplus::RectF(padX, bodyTop, static_cast<float>(width) - padX * 2.0f, rowH),
                          &centerSf, &emptyBrush);
         } else {
-            const float pillW = std::min(168.0f * sc, actualColW * 0.40f);
+            const float pillW = std::min(156.0f * sc, actualColW * 0.34f);
             const float pillH = 26.0f * sc;
             Gdiplus::SolidBrush pillFill(Gdiplus::Color(105, 37, 99, 235));
             Gdiplus::Pen pillBorder(Gdiplus::Color(120, 96, 165, 250), 1.0f);
             Gdiplus::SolidBrush pillText(Gdiplus::Color(255, 219, 234, 254));
-            Gdiplus::SolidBrush descText(Gdiplus::Color(255, 226, 232, 240));
+            Gdiplus::SolidBrush nameText(Gdiplus::Color(255, 241, 245, 249));
+            Gdiplus::SolidBrush actText(Gdiplus::Color(255, 148, 163, 184));
             Gdiplus::SolidBrush appBadgeFill(Gdiplus::Color(70, 16, 185, 129));
             Gdiplus::SolidBrush appBadgeText(Gdiplus::Color(255, 110, 231, 183));
             Gdiplus::SolidBrush rowAltBg(Gdiplus::Color(14, 255, 255, 255));
+
+            const float colGapSmall = 10.0f * sc;
+            const float nameW = std::clamp((actualColW - pillW - colGapSmall * 2.0f) * 0.44f, 84.0f * sc, 150.0f * sc);
 
             for (int i = 0; i < shownCount; ++i) {
                 const auto& e = entries[static_cast<size_t>(i)];
@@ -339,7 +343,7 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                     delete bg;
                 }
 
-                // Gesture pill badge
+                // Gesture pill badge (left-aligned inside pill so finger counts align vertically)
                 const float py = ry + (rowH - pillH) * 0.5f;
                 Gdiplus::GraphicsPath* pill = CreateRoundedRect(rx, py, pillW, pillH, 8.0f * sc);
                 g.FillPath(&pillFill, pill);
@@ -347,8 +351,8 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                 delete pill;
 
                 g.DrawString(e.gestureText.c_str(), -1, &gestureFont,
-                             Gdiplus::RectF(rx + 6.0f * sc, py, pillW - 12.0f * sc, pillH),
-                             &centerSf, &pillText);
+                             Gdiplus::RectF(rx + 10.0f * sc, py, pillW - 14.0f * sc, pillH),
+                             &leftSf, &pillText);
 
                 float rightLimit = rx + actualColW;
                 if (e.appSpecific) {
@@ -364,11 +368,17 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                     rightLimit = bx - 6.0f * sc;
                 }
 
-                const float descX = rx + pillW + 10.0f * sc;
-                const std::wstring desc = e.nameText + L"  →  " + e.actionText;
-                g.DrawString(desc.c_str(), -1, &rowFont,
-                             Gdiplus::RectF(descX, ry, std::max(20.0f, rightLimit - descX), rowH),
-                             &leftSf, &descText);
+                const float nameX = rx + pillW + colGapSmall;
+                g.DrawString(e.nameText.c_str(), -1, &rowFont,
+                             Gdiplus::RectF(nameX, ry, nameW, rowH),
+                             &leftSf, &nameText);
+
+                const float actX = nameX + nameW + colGapSmall;
+                if (rightLimit > actX + 16.0f * sc) {
+                    g.DrawString(e.actionText.c_str(), -1, &rowFont,
+                                 Gdiplus::RectF(actX, ry, rightLimit - actX, rowH),
+                                 &leftSf, &actText);
+                }
             }
 
             if (twoCol) {

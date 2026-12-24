@@ -9,6 +9,7 @@
 #include <uiautomation.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cwctype>
 #include <mutex>
 #include <set>
@@ -19,6 +20,7 @@ namespace touchkey {
 namespace {
 
 CheatSheetToggleFn g_cheatSheetToggleFn = nullptr;
+MouseClickFinishFn g_mouseClickFinishFn = nullptr;
 std::mutex g_desktopStateMutex;
 std::vector<HWND> g_desktopSavedWindows;
 
@@ -342,6 +344,76 @@ void SendHotkeyWorker(HotkeySpec hk) {
         LogLine(L"SendInput 未能完整发送按键 (err=" + std::to_wstring(lastErr) +
                 L"，可能目标窗口具有更高权限，请尝试以管理员身份运行 TouchKey): " +
                 FormatHotkeyText(hk));
+    }
+}
+
+void SendMouseClickWorker(POINT targetPt, bool rightButton, bool doubleClick) {
+    // Allow overlay WS_EX_TRANSPARENT hit-test update and pointer-up teardown to settle.
+    Sleep(14);
+
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+    const LONG absX = std::clamp<LONG>(
+        static_cast<LONG>(std::llround((static_cast<double>(targetPt.x - vx) * 65535.0) /
+                                       static_cast<double>(std::max(1, vw - 1)))),
+        0, 65535);
+    const LONG absY = std::clamp<LONG>(
+        static_cast<LONG>(std::llround((static_cast<double>(targetPt.y - vy) * 65535.0) /
+                                       static_cast<double>(std::max(1, vh - 1)))),
+        0, 65535);
+
+    auto sendMove = [&]() {
+        SetCursorPos(targetPt.x, targetPt.y);
+        INPUT inp = {};
+        inp.type = INPUT_MOUSE;
+        inp.mi.dx = absX;
+        inp.mi.dy = absY;
+        inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        SendInput(1, &inp, sizeof(INPUT));
+    };
+
+    auto sendClick = [&](DWORD downFlag, DWORD upFlag) -> bool {
+        INPUT down = {};
+        down.type = INPUT_MOUSE;
+        down.mi.dx = absX;
+        down.mi.dy = absY;
+        down.mi.dwFlags = downFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+        INPUT up = {};
+        up.type = INPUT_MOUSE;
+        up.mi.dx = absX;
+        up.mi.dy = absY;
+        up.mi.dwFlags = upFlag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+
+        const bool ok1 = (SendInput(1, &down, sizeof(INPUT)) == 1);
+        Sleep(18);
+        const bool ok2 = (SendInput(1, &up, sizeof(INPUT)) == 1);
+        return ok1 && ok2;
+    };
+
+    const DWORD downFlag = rightButton ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+    const DWORD upFlag = rightButton ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+
+    sendMove();
+    Sleep(8);
+    bool ok = sendClick(downFlag, upFlag);
+    if (doubleClick) {
+        Sleep(36);
+        sendMove();
+        ok = sendClick(downFlag, upFlag) && ok;
+    }
+
+    if (!ok) {
+        LogLine(L"SendInput 未能完整发送鼠标点击 (err=" + std::to_wstring(GetLastError()) + L")");
+    }
+
+    // Keep tint click-through briefly so target window finishes dispatching the synthetic click.
+    Sleep(35);
+    if (g_mouseClickFinishFn) {
+        g_mouseClickFinishFn();
     }
 }
 
@@ -749,6 +821,10 @@ std::wstring ActionTypeDisplayName(ActionType actionType) {
     case ActionType::RunCommand: return L"运行程序/命令";
     case ActionType::ToggleCheatSheet: return L"显示/隐藏手势说明悬浮窗";
     case ActionType::ToggleVirtualTouchpad: return L"呼出/收起虚拟触摸板";
+    case ActionType::MouseLeftClick: return L"鼠标左键单击（点击处）";
+    case ActionType::MouseLeftDoubleClick: return L"鼠标左键双击（点击处）";
+    case ActionType::MouseRightClick: return L"鼠标右键单击（点击处）";
+    case ActionType::MouseRightDoubleClick: return L"鼠标右键双击（点击处）";
     }
     return L"未知动作";
 }
@@ -895,6 +971,17 @@ void SetCheatSheetToggleHandler(CheatSheetToggleFn fn) {
     g_cheatSheetToggleFn = fn;
 }
 
+void SetMouseClickFinishHandler(MouseClickFinishFn fn) {
+    g_mouseClickFinishFn = fn;
+}
+
+bool IsMouseClickAction(ActionType actionType) {
+    return actionType == ActionType::MouseLeftClick ||
+           actionType == ActionType::MouseLeftDoubleClick ||
+           actionType == ActionType::MouseRightClick ||
+           actionType == ActionType::MouseRightDoubleClick;
+}
+
 bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstring& outError) {
     outError.clear();
     if (!IsProcessElevated() && foregroundHwnd && IsWindowProcessElevated(foregroundHwnd)) {
@@ -932,7 +1019,8 @@ bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstr
     return true;
 }
 
-bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError) {
+bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError,
+                   const POINT* clickScreenPt) {
     outError.clear();
     switch (rule.actionType) {
     case ActionType::Hotkey: {
@@ -1008,6 +1096,32 @@ bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& o
             return false;
         }
         g_cheatSheetToggleFn();
+        return true;
+    }
+    case ActionType::MouseLeftClick:
+    case ActionType::MouseLeftDoubleClick:
+    case ActionType::MouseRightClick:
+    case ActionType::MouseRightDoubleClick: {
+        POINT pt = {};
+        if (clickScreenPt) {
+            pt = *clickScreenPt;
+        } else if (!GetCursorPos(&pt)) {
+            outError = L"无法获取点击坐标";
+            return false;
+        }
+        HWND underPt = WindowFromPoint(pt);
+        HWND targetTop = underPt ? GetAncestor(underPt, GA_ROOT) : foregroundHwnd;
+        if (!IsProcessElevated() && targetTop && IsWindowProcessElevated(targetTop)) {
+            outError = L"点击位置的目标窗口为管理员权限，请点击“以管理员重启”";
+            return false;
+        }
+        const bool rightBtn = (rule.actionType == ActionType::MouseRightClick ||
+                               rule.actionType == ActionType::MouseRightDoubleClick);
+        const bool dbl = (rule.actionType == ActionType::MouseLeftDoubleClick ||
+                          rule.actionType == ActionType::MouseRightDoubleClick);
+        LogLine(L"动作通道 [MouseClick] " + ActionTypeDisplayName(rule.actionType) +
+                L" @(" + std::to_wstring(pt.x) + L"," + std::to_wstring(pt.y) + L")");
+        std::thread([pt, rightBtn, dbl]() { SendMouseClickWorker(pt, rightBtn, dbl); }).detach();
         return true;
     }
     }

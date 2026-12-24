@@ -65,6 +65,8 @@ enum {
     IDE_KIND_DIR = 2006,
     IDE_KIND_BUILTIN = 2007,
     IDE_KIND_CUSTOM = 2008,
+    IDE_KIND_TAP = 2009,
+    IDE_KIND_DOUBLETAP = 2039,
     IDE_CMB_DIR = 2010,
     IDE_CMB_BUILTIN = 2011,
     IDE_BTN_CLEAR_REC = 2013,
@@ -203,6 +205,7 @@ struct EditorState {
     HWND rdoChNone = nullptr, rdoChGreen = nullptr, rdoChYellow = nullptr, rdoChRed = nullptr;
     HWND rdoF1 = nullptr, rdoF2 = nullptr, rdoF3 = nullptr, rdoF4 = nullptr;
     HWND rdoKindDir = nullptr, rdoKindBuiltin = nullptr, rdoKindCustom = nullptr;
+    HWND rdoKindTap = nullptr, rdoKindDoubleTap = nullptr;
     HWND cmbDir = nullptr;
     HWND cmbBuiltin = nullptr;
     HWND chkReverse = nullptr;
@@ -313,17 +316,43 @@ void DrawDirectionArrow(Gdiplus::Graphics& g, DirectionType dir, const Gdiplus::
     const float cx = box.X + box.Width * 0.5f;
     const float cy = box.Y + box.Height * 0.5f;
     const float len = std::min(box.Width, box.Height) * 0.28f;
+    const float diag = len * 0.78f;
     Gdiplus::PointF p1, p2;
     switch (dir) {
-    case DirectionType::Up: p1 = {cx, cy + len}; p2 = {cx, cy - len}; break;
-    case DirectionType::Down: p1 = {cx, cy - len}; p2 = {cx, cy + len}; break;
-    case DirectionType::Left: p1 = {cx + len, cy}; p2 = {cx - len, cy}; break;
-    case DirectionType::Right: p1 = {cx - len, cy}; p2 = {cx + len, cy}; break;
+    case DirectionType::Up:        p1 = {cx, cy + len};          p2 = {cx, cy - len}; break;
+    case DirectionType::Down:      p1 = {cx, cy - len};          p2 = {cx, cy + len}; break;
+    case DirectionType::Left:      p1 = {cx + len, cy};          p2 = {cx - len, cy}; break;
+    case DirectionType::Right:     p1 = {cx - len, cy};          p2 = {cx + len, cy}; break;
+    case DirectionType::UpLeft:    p1 = {cx + diag, cy + diag};  p2 = {cx - diag, cy - diag}; break;
+    case DirectionType::UpRight:   p1 = {cx - diag, cy + diag};  p2 = {cx + diag, cy - diag}; break;
+    case DirectionType::DownLeft:  p1 = {cx + diag, cy - diag};  p2 = {cx - diag, cy + diag}; break;
+    case DirectionType::DownRight: p1 = {cx - diag, cy - diag};  p2 = {cx + diag, cy + diag}; break;
     }
     Gdiplus::Pen pen(Gdiplus::Color(255, 37, 99, 235), 4.0f * scale);
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapArrowAnchor);
     g.DrawLine(&pen, p1, p2);
+    const float r = 5.0f * scale;
+    Gdiplus::SolidBrush startBr(Gdiplus::Color(255, 34, 197, 94));
+    g.FillEllipse(&startBr, p1.X - r, p1.Y - r, r * 2.0f, r * 2.0f);
+}
+
+void DrawTapPreview(Gdiplus::Graphics& g, bool isDoubleTap, const Gdiplus::RectF& box, float scale) {
+    const float cx = box.X + box.Width * 0.5f;
+    const float cy = box.Y + box.Height * 0.5f;
+    const float baseR = std::min(box.Width, box.Height) * 0.16f;
+    Gdiplus::SolidBrush coreBr(Gdiplus::Color(255, 37, 99, 235));
+    Gdiplus::Pen ring1(Gdiplus::Color(175, 59, 130, 246), 2.5f * scale);
+    Gdiplus::Pen ring2(Gdiplus::Color(110, 96, 165, 250), 2.0f * scale);
+    g.FillEllipse(&coreBr, cx - baseR * 0.55f, cy - baseR * 0.55f, baseR * 1.1f, baseR * 1.1f);
+    g.DrawEllipse(&ring1, cx - baseR * 1.25f, cy - baseR * 1.25f, baseR * 2.5f, baseR * 2.5f);
+    if (isDoubleTap) {
+        g.DrawEllipse(&ring2, cx - baseR * 1.95f, cy - baseR * 1.95f, baseR * 3.9f, baseR * 3.9f);
+        Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
+        Gdiplus::Font badgeF(&ff, 13.0f * scale, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        Gdiplus::SolidBrush badgeBr(Gdiplus::Color(255, 37, 99, 235));
+        g.DrawString(L"×2", -1, &badgeF, Gdiplus::PointF(cx + baseR * 1.1f, cy - baseR * 1.6f), &badgeBr);
+    }
 }
 
 // ---------- Diagnostic Canvas Window Proc ----------
@@ -493,12 +522,18 @@ LRESULT CALLBACK DiagCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 void UpdateEditorRecInfo(EditorState* es) {
     if (!es || !es->lblRecInfo) return;
     if (SendMessageW(es->rdoKindDir, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-        SetWindowTextW(es->lblRecInfo, L"当前预览：方向滑动手势（绿点起 / 箭头方向）");
+        SetWindowTextW(es->lblRecInfo, L"当前预览：方向滑动手势（支持正交 4 向与 45° 斜向；绿点起 / 箭头方向）");
     } else if (SendMessageW(es->rdoKindBuiltin, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         const bool isRev = (es->chkReverse && SendMessageW(es->chkReverse, BM_GETCHECK, 0, 0) == BST_CHECKED);
         SetWindowTextW(es->lblRecInfo, isRev
             ? L"当前预览：内置图形反向模板（绿点起手，红点收尾）"
             : L"当前预览：内置图形模板（绿点起手，红点收尾）");
+    } else if (SendMessageW(es->rdoKindTap, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        SetWindowTextW(es->lblRecInfo,
+                       L"当前预览：单击轻点（动作选鼠标点击时，直接点击手指轻点处；同通道若有双击会等待约 280ms 区分）");
+    } else if (SendMessageW(es->rdoKindDoubleTap, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        SetWindowTextW(es->lblRecInfo,
+                       L"当前预览：连续轻点两下（动作选鼠标点击时，直接点击第二次轻点的位置）");
     } else {
         if (es->recordedPreview.size() >= 8) {
             SetWindowTextW(es->lblRecInfo,
@@ -672,13 +707,17 @@ LRESULT CALLBACK RecordCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 
             if (es) {
                 if (SendMessageW(es->rdoKindDir, BM_GETCHECK, 0, 0) == BST_CHECKED) {
-                    const int dirIdx = std::clamp<int>(static_cast<int>(SendMessageW(es->cmbDir, CB_GETCURSEL, 0, 0)), 0, 3);
+                    const int dirIdx = std::clamp<int>(static_cast<int>(SendMessageW(es->cmbDir, CB_GETCURSEL, 0, 0)), 0, kDirectionCount - 1);
                     DrawDirectionArrow(g, static_cast<DirectionType>(dirIdx), box, sc);
                 } else if (SendMessageW(es->rdoKindBuiltin, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                     const int sIdx = std::clamp<int>(static_cast<int>(SendMessageW(es->cmbBuiltin, CB_GETCURSEL, 0, 0)), 0, kBuiltinShapeCount - 1);
                     const bool isRev = (es->chkReverse && SendMessageW(es->chkReverse, BM_GETCHECK, 0, 0) == BST_CHECKED);
                     const auto pts = GetBuiltinShapeRaw(static_cast<BuiltinShapeType>(sIdx), isRev);
                     DrawFittedPolyline(g, pts, box, Gdiplus::Color(255, 37, 99, 235), 4.0f * sc, true);
+                } else if (SendMessageW(es->rdoKindTap, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    DrawTapPreview(g, false, box, sc);
+                } else if (SendMessageW(es->rdoKindDoubleTap, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+                    DrawTapPreview(g, true, box, sc);
                 } else {
                     if (es->mouseDrawing && es->activeMouseStroke.size() >= 2) {
                         DrawFittedPolyline(g, es->activeMouseStroke, box, Gdiplus::Color(255, 59, 130, 246), 3.5f * sc, true);
@@ -736,7 +775,7 @@ bool ValidateAndSaveEditor(EditorState* es) {
         r.kind = GestureKind::Direction;
         if (!hasChannel && r.fingerCount < 2) r.fingerCount = 2;
         r.direction = static_cast<DirectionType>(
-            std::clamp<int>(static_cast<int>(SendMessageW(es->cmbDir, CB_GETCURSEL, 0, 0)), 0, 3));
+            std::clamp<int>(static_cast<int>(SendMessageW(es->cmbDir, CB_GETCURSEL, 0, 0)), 0, kDirectionCount - 1));
         r.customPoints.clear();
     } else if (SendMessageW(es->rdoKindBuiltin, BM_GETCHECK, 0, 0) == BST_CHECKED) {
         r.kind = GestureKind::BuiltinShape;
@@ -746,6 +785,14 @@ bool ValidateAndSaveEditor(EditorState* es) {
         if (IsBuiltinShapeReversible(r.builtinShape)) {
             r.reverseShape = (es->chkReverse && SendMessageW(es->chkReverse, BM_GETCHECK, 0, 0) == BST_CHECKED);
         }
+        r.customPoints.clear();
+    } else if (SendMessageW(es->rdoKindTap, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        r.kind = GestureKind::Tap;
+        if (!hasChannel && r.fingerCount < 2) r.fingerCount = 2;
+        r.customPoints.clear();
+    } else if (SendMessageW(es->rdoKindDoubleTap, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        r.kind = GestureKind::DoubleTap;
+        if (!hasChannel && r.fingerCount < 2) r.fingerCount = 2;
         r.customPoints.clear();
     } else {
         if (!hasChannel && r.fingerCount < 2) r.fingerCount = 2;
@@ -772,7 +819,7 @@ bool ValidateAndSaveEditor(EditorState* es) {
     }
 
     r.actionType = static_cast<ActionType>(
-        std::clamp<int>(static_cast<int>(SendMessageW(es->cmbAction, CB_GETCURSEL, 0, 0)), 0, 7));
+        std::clamp<int>(static_cast<int>(SendMessageW(es->cmbAction, CB_GETCURSEL, 0, 0)), 0, kActionTypeCount - 1));
 
     if (r.actionType == ActionType::Hotkey) {
         r.hotkey.ctrl = SendMessageW(es->chkCtrl, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -813,7 +860,8 @@ LRESULT CALLBACK EditorWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         const WORD code = HIWORD(wParam);
         if (id == IDE_CH_NONE || id == IDE_CH_GREEN || id == IDE_CH_YELLOW || id == IDE_CH_RED ||
             id == IDE_FINGER_1 || id == IDE_FINGER_2 || id == IDE_FINGER_3 || id == IDE_FINGER_4 ||
-            id == IDE_KIND_DIR || id == IDE_KIND_BUILTIN || id == IDE_KIND_CUSTOM) {
+            id == IDE_KIND_DIR || id == IDE_KIND_BUILTIN || id == IDE_KIND_CUSTOM ||
+            id == IDE_KIND_TAP || id == IDE_KIND_DOUBLETAP) {
             UpdateEditorVisibilityAndPreview(es);
             return 0;
         }
@@ -933,7 +981,7 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
     es.fontBold = CreateUiFont(dpi, 10, FW_SEMIBOLD);
 
     auto S = [dpi](int v) { return Dpi(dpi, v); };
-    const int winW = S(680);
+    const int winW = S(716);
     const int winH = S(668);
 
     RECT parentRc = {};
@@ -1026,20 +1074,28 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
     y += S(46);
 
     // Row 3: Gesture kind + selector (left) & Canvas (right)
-    const int leftW = S(356);
+    const int leftW = S(392);
     mkLabel(L"手势类型:", mx, y, S(86), S(32), true);
     es.rdoKindDir = CreateWindowExW(0, L"BUTTON", L"方向", WS_CHILD | WS_VISIBLE | WS_GROUP | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                                    mx + S(92), y, S(80), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_DIR), ctx->hInstance, nullptr);
+                                    mx + S(92), y, S(56), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_DIR), ctx->hInstance, nullptr);
     es.rdoKindBuiltin = CreateWindowExW(0, L"BUTTON", L"图形", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                                        mx + S(178), y, S(80), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_BUILTIN), ctx->hInstance, nullptr);
+                                        mx + S(153), y, S(56), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_BUILTIN), ctx->hInstance, nullptr);
     es.rdoKindCustom = CreateWindowExW(0, L"BUTTON", L"录制", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
-                                       mx + S(264), y, S(80), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_CUSTOM), ctx->hInstance, nullptr);
+                                       mx + S(214), y, S(56), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_CUSTOM), ctx->hInstance, nullptr);
+    es.rdoKindTap = CreateWindowExW(0, L"BUTTON", L"单击", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+                                    mx + S(275), y, S(56), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_TAP), ctx->hInstance, nullptr);
+    es.rdoKindDoubleTap = CreateWindowExW(0, L"BUTTON", L"双击", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON | BS_PUSHLIKE,
+                                          mx + S(336), y, S(56), S(34), hwnd, reinterpret_cast<HMENU>(IDE_KIND_DOUBLETAP), ctx->hInstance, nullptr);
     ApplyFont(es.rdoKindDir, es.font);
     ApplyFont(es.rdoKindBuiltin, es.font);
     ApplyFont(es.rdoKindCustom, es.font);
+    ApplyFont(es.rdoKindTap, es.font);
+    ApplyFont(es.rdoKindDoubleTap, es.font);
     HWND kSel = es.rdoKindDir;
     if (es.draft.kind == GestureKind::BuiltinShape) kSel = es.rdoKindBuiltin;
     else if (es.draft.kind == GestureKind::CustomShape) kSel = es.rdoKindCustom;
+    else if (es.draft.kind == GestureKind::Tap) kSel = es.rdoKindTap;
+    else if (es.draft.kind == GestureKind::DoubleTap) kSel = es.rdoKindDoubleTap;
     SendMessageW(kSel, BM_SETCHECK, BST_CHECKED, 0);
 
     // Canvas on the right
@@ -1051,10 +1107,10 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
                                    hwnd, reinterpret_cast<HMENU>(IDE_REC_CANVAS), ctx->hInstance, nullptr);
 
     y += S(46);
-    es.cmbDir = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                mx + S(92), y, S(252), S(200), hwnd, reinterpret_cast<HMENU>(IDE_CMB_DIR), ctx->hInstance, nullptr);
+    es.cmbDir = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                mx + S(92), y, S(252), S(260), hwnd, reinterpret_cast<HMENU>(IDE_CMB_DIR), ctx->hInstance, nullptr);
     ApplyFont(es.cmbDir, es.font);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < kDirectionCount; ++i) {
         SendMessageW(es.cmbDir, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(DirectionDisplayName(static_cast<DirectionType>(i)).c_str()));
     }
     SendMessageW(es.cmbDir, CB_SETCURSEL, static_cast<WPARAM>(es.draft.direction), 0);
@@ -1108,10 +1164,10 @@ bool ShowRuleEditorModal(AppContext* ctx, HWND parentHwnd, bool isEdit, int edit
 
     // Row 5: Action type
     mkLabel(L"触发动作:", mx, y, S(86), S(32), true);
-    es.cmbAction = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                   mx + S(92), y, S(260), S(260), hwnd, reinterpret_cast<HMENU>(IDE_CMB_ACTION), ctx->hInstance, nullptr);
+    es.cmbAction = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                   mx + S(92), y, S(280), S(300), hwnd, reinterpret_cast<HMENU>(IDE_CMB_ACTION), ctx->hInstance, nullptr);
     ApplyFont(es.cmbAction, es.font);
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < kActionTypeCount; ++i) {
         SendMessageW(es.cmbAction, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(ActionTypeDisplayName(static_cast<ActionType>(i)).c_str()));
     }
     SendMessageW(es.cmbAction, CB_SETCURSEL, static_cast<WPARAM>(es.draft.actionType), 0);
@@ -2307,9 +2363,14 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             const auto rule = ctx->config.rules[ruleIdx];
             std::wstring err;
             if (rule.actionType == ActionType::Hotkey || rule.actionType == ActionType::CloseWindow ||
-                rule.actionType == ActionType::MinimizeWindow || rule.actionType == ActionType::ToggleMaximize) {
+                rule.actionType == ActionType::MinimizeWindow || rule.actionType == ActionType::ToggleMaximize ||
+                IsMouseClickAction(rule.actionType)) {
                 if (rule.actionType == ActionType::CloseWindow) {
                     MessageBoxW(hwnd, L"“关闭前台窗口”动作在真实手势触发时会关闭当前活动窗口，这里不做误关演示。", L"提示", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                if (IsMouseClickAction(rule.actionType)) {
+                    MessageBoxW(hwnd, L"鼠标点击动作在真实手势触发时会直接点击手指轻点处的目标，这里不做原地自点击演示。", L"提示", MB_OK | MB_ICONINFORMATION);
                     return 0;
                 }
                 if (ctx->onShowToast) {
@@ -2748,9 +2809,9 @@ void OpenSystemGesturesDialog(AppContext* ctx, HWND parentHwnd) {
 
     HWND lblGuide = CreateWindowExW(
         0, L"STATIC",
-        L"• 颜色通道 + 单指手势：按住悬浮条绿/黄/红键 + 另一手单指绘制仅占 2 个触点，"
+        L"• 颜色通道 + 1 指手势：按住悬浮条绿/黄/红键 + 另一手单指绘制仅占 2 个触点，"
         L"不会触发 Windows 系统 3/4 指手势，开箱即用无需修改系统设置。\n\n"
-        L"• 免按 3 指 / 4 指手势（可选）：若需避免与系统自带三/四指手势冲突，"
+        L"• 颜色通道 + 2 指手势（共 3 触点）及免按 3/4 指手势：为避免与系统自带三/四指手势冲突，"
         L"请点击下方「打开 Windows 触控设置」，手动关闭「三指和四指触控手势」。",
         WS_CHILD | WS_VISIBLE,
         mx, y, cw - mx * 2, S(104), hwnd, nullptr, ctx->hInstance, nullptr);
@@ -2800,17 +2861,19 @@ struct PresetsPickerState {
 
 PresetsPickerState* g_presetsDlg = nullptr;
 
-void SetPresetChecksByCategory(PresetsPickerState* ps,
-                               const wchar_t* cat1,
-                               const wchar_t* cat2 = nullptr,
-                               const wchar_t* cat3 = nullptr) {
+void SetPresetChecksByChannels(PresetsPickerState* ps,
+                               bool green,
+                               bool yellow,
+                               bool red) {
     if (!ps || !ps->lvPresets) return;
     const auto& catalog = GetCommonPresetCatalog();
     for (size_t i = 0; i < catalog.size(); ++i) {
-        const std::wstring cat = catalog[i].category;
-        if (!cat1 && !cat2 && !cat3) {
+        const TriggerChannel ch = catalog[i].rule.triggerChannel;
+        if (!green && !yellow && !red) {
             ListView_SetCheckState(ps->lvPresets, static_cast<int>(i), FALSE);
-        } else if ((cat1 && cat == cat1) || (cat2 && cat == cat2) || (cat3 && cat == cat3)) {
+        } else if ((green && ch == TriggerChannel::Green) ||
+                   (yellow && ch == TriggerChannel::Yellow) ||
+                   (red && ch == TriggerChannel::Red)) {
             ListView_SetCheckState(ps->lvPresets, static_cast<int>(i), TRUE);
         }
     }
@@ -2823,26 +2886,23 @@ LRESULT CALLBACK PresetsPickerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         if (!ps || !ps->ctx) break;
         const WORD id = LOWORD(wParam);
         if (id == IDPR_BTN_SEL_ALL_COLORS) {
-            SetPresetChecksByCategory(ps,
-                                      L"绿键 · 编辑导航与方向",
-                                      L"黄键 · 标签浏览与选区",
-                                      L"红键 · 窗口与系统控制");
+            SetPresetChecksByChannels(ps, true, true, true);
             return 0;
         }
         if (id == IDPR_BTN_SEL_GREEN) {
-            SetPresetChecksByCategory(ps, L"绿键 · 编辑导航与方向");
+            SetPresetChecksByChannels(ps, true, false, false);
             return 0;
         }
         if (id == IDPR_BTN_SEL_YELLOW) {
-            SetPresetChecksByCategory(ps, L"黄键 · 标签浏览与选区");
+            SetPresetChecksByChannels(ps, false, true, false);
             return 0;
         }
         if (id == IDPR_BTN_SEL_RED) {
-            SetPresetChecksByCategory(ps, L"红键 · 窗口与系统控制");
+            SetPresetChecksByChannels(ps, false, false, true);
             return 0;
         }
         if (id == IDPR_BTN_CLEAR) {
-            SetPresetChecksByCategory(ps, nullptr, nullptr, nullptr);
+            SetPresetChecksByChannels(ps, false, false, false);
             return 0;
         }
         if (id == IDPR_BTN_ADD_SELECTED) {

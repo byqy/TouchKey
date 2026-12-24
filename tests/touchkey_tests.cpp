@@ -451,9 +451,9 @@ void TestCommonPresetsAndDefaults() {
     Check(hasRedTouchKb && hasRedVirtualTouchpad && hasRedChevronRight,
           "First-run defaults include Red Up touch keyboard, Red Down virtual touchpad, and Red ChevronRight");
 
-    // Verify AddSelectedPresets deduplicates cleanly (0=复制, 1=粘贴, 2=撤销, 3=重做, 10=手势说明悬浮窗).
+    // Verify AddSelectedPresets deduplicates cleanly (0=复制, 1=粘贴, 2=撤销, 3=重做, 8=手势说明悬浮窗).
     size_t skipped = 0;
-    const size_t addedDup = AddSelectedPresets(cfg, {0, 1, 2, 3, 10}, skipped);
+    const size_t addedDup = AddSelectedPresets(cfg, {0, 1, 2, 3, 8}, skipped);
     Check(addedDup == 0 && skipped == 5 && cfg.rules.size() == 18,
           "AddSelectedPresets skips duplicate gestures cleanly");
 
@@ -462,7 +462,7 @@ void TestCommonPresetsAndDefaults() {
     Check(addedMix == 1 && skipped == 1 && cfg.rules.size() == 19,
           "AddSelectedPresets adds new preset and skips duplicate");
 
-    // Verify redesigned 37-rule catalog breakdown and zero duplicate names.
+    // Verify redesigned 39-rule catalog breakdown and zero duplicate names.
     const auto& catalog = GetCommonPresetCatalog();
     size_t replaceIdx = catalog.size();
     int greenCount = 0, yellowCount = 0, redCount = 0, directCount = 0;
@@ -470,8 +470,8 @@ void TestCommonPresetsAndDefaults() {
     for (size_t i = 0; i < catalog.size(); ++i) {
         const std::wstring cat = catalog[i].category;
         if (catalog[i].rule.triggerChannel == TriggerChannel::None) ++directCount;
-        if (cat == L"绿键 · 编辑导航与方向") ++greenCount;
-        else if (cat == L"黄键 · 标签浏览与选区") ++yellowCount;
+        if (cat == L"绿键 · 编辑导航与选区") ++greenCount;
+        else if (cat == L"黄键 · 标签浏览与编辑控制") ++yellowCount;
         else if (cat == L"红键 · 窗口与系统控制") {
             ++redCount;
             if (catalog[i].rule.builtinShape == BuiltinShapeType::ChevronRight) {
@@ -493,10 +493,10 @@ void TestCommonPresetsAndDefaults() {
             else ++quickArrows;
         }
     }
-    Check(catalog.size() == 37 && greenCount == 15 && yellowCount == 12 && redCount == 10 &&
+    Check(catalog.size() == 39 && greenCount == 17 && yellowCount == 12 && redCount == 10 &&
           directCount == 0 && zeroNameDup &&
           quickArrows == 4 && quickShiftArrows == 4,
-          "Redesigned 37-rule catalog breakdown (15/12/10, 0 direct) and quick arrows verified",
+          "Redesigned 39-rule catalog breakdown (17/12/10, 0 direct) and quick arrows verified",
           "cat=" + std::to_string(catalog.size()) + " g=" + std::to_string(greenCount) +
           " y=" + std::to_string(yellowCount) + " r=" + std::to_string(redCount) +
           " d=" + std::to_string(directCount));
@@ -827,8 +827,10 @@ void TestTriggerChannelAndForceFinish() {
     disabledGreen.enabled = false;
     csCfg.rules = {gUndo, appGreen, rClose, disabledGreen};
     const auto gEntries = CollectChannelCheatSheetEntries(csCfg, L"code.exe", TriggerChannel::Green);
-    Check(gEntries.size() == 2 && gEntries[0].nameText == L"AppGreen" && gEntries[0].appSpecific,
-          "CollectChannelCheatSheetEntries filters by channel, app, and enabled state");
+    Check(gEntries.size() == 2 && gEntries[0].nameText == L"AppGreen" && gEntries[0].appSpecific &&
+          gEntries[0].gestureText.find(L"[绿]") == std::wstring::npos &&
+          gEntries[0].gestureText.rfind(L"1指 ", 0) == 0,
+          "CollectChannelCheatSheetEntries filters by channel/app and omits redundant [绿] badge");
 }
 
 void TestCheatSheetFilteringAndCustomHint() {
@@ -996,7 +998,8 @@ void TestContinuousArrowAndJoystickHint() {
               "Swipe-and-hold engages hold-repeat and fires repeated Right steps");
     }
 
-    // 6. FindMatchingArrowDirectionRule matches Green arrow & Yellow Shift+arrow, skips Red Max/Min.
+    // 6. FindMatchingArrowDirectionRule matches Green 1F arrows, Green 2F Shift+arrows, Yellow 2F Backspace/Delete,
+    //    and skips Yellow 2F Enter/Esc & Red actions.
     {
         AppConfig cfg;
         const auto& catalog = GetCommonPresetCatalog();
@@ -1005,15 +1008,21 @@ void TestContinuousArrowAndJoystickHint() {
         size_t skipped = 0;
         AddSelectedPresets(cfg, allIdx, skipped);
 
-        const int gLeft = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Green, 1, DirectionType::Left, L"notepad.exe");
-        const int yUp = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Yellow, 1, DirectionType::Up, L"notepad.exe");
-        const int rUp = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Red, 1, DirectionType::Up, L"notepad.exe");
-        Check(gLeft >= 0 && cfg.rules[static_cast<size_t>(gLeft)].hotkey.vk == VK_LEFT &&
-              !cfg.rules[static_cast<size_t>(gLeft)].hotkey.shift &&
-              yUp >= 0 && cfg.rules[static_cast<size_t>(yUp)].hotkey.vk == VK_UP &&
-              cfg.rules[static_cast<size_t>(yUp)].hotkey.shift &&
-              rUp == -1,
-              "FindMatchingArrowDirectionRule matches Green arrows & Yellow Shift+arrows, skips Red Max/Min");
+        const int g1Left = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Green, 1, DirectionType::Left, L"notepad.exe");
+        const int g2Up = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Green, 2, DirectionType::Up, L"notepad.exe");
+        const int y2Left = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Yellow, 2, DirectionType::Left, L"notepad.exe");
+        const int y2Right = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Yellow, 2, DirectionType::Right, L"notepad.exe");
+        const int y2Up = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Yellow, 2, DirectionType::Up, L"notepad.exe");
+        const int y2Down = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Yellow, 2, DirectionType::Down, L"notepad.exe");
+        const int r1Up = FindMatchingArrowDirectionRule(cfg.rules, TriggerChannel::Red, 1, DirectionType::Up, L"notepad.exe");
+        Check(g1Left >= 0 && cfg.rules[static_cast<size_t>(g1Left)].hotkey.vk == VK_LEFT &&
+              !cfg.rules[static_cast<size_t>(g1Left)].hotkey.shift &&
+              g2Up >= 0 && cfg.rules[static_cast<size_t>(g2Up)].hotkey.vk == VK_UP &&
+              cfg.rules[static_cast<size_t>(g2Up)].hotkey.shift &&
+              y2Left >= 0 && cfg.rules[static_cast<size_t>(y2Left)].hotkey.vk == VK_BACK &&
+              y2Right >= 0 && cfg.rules[static_cast<size_t>(y2Right)].hotkey.vk == VK_DELETE &&
+              y2Up == -1 && y2Down == -1 && r1Up == -1,
+              "FindMatchingArrowDirectionRule matches Green 1F/2F arrows & Yellow 2F Backspace/Delete, skips Enter/Esc/Red");
     }
 
     // 7. Joystick hint hysteresis
@@ -1372,6 +1381,292 @@ void TestNewShapesAndFullCrossConfusion() {
     }
 }
 
+void TestDiagonalDirectionsAndChannelTwoFinger() {
+    auto makeRay = [](float deg, float len = 0.25f) {
+        constexpr float kPi = 3.14159265358979323846f;
+        const float rad = deg * kPi / 180.0f;
+        const float dx = std::cos(rad) * len;
+        const float dy = std::sin(rad) * len;
+        std::vector<Point2D> pts;
+        for (int i = 0; i <= 10; ++i) {
+            const float f = static_cast<float>(i) / 10.0f;
+            pts.push_back({0.5f + dx * f, 0.5f + dy * f});
+        }
+        return pts;
+    };
+
+    // 1. All 8 directions classify cleanly, and the 4-degree buffer deadzone (26 deg) rejects cleanly.
+    struct DirCase {
+        float deg;
+        DirectionType expected;
+    };
+    const DirCase cases[] = {
+        {0.0f, DirectionType::Right},
+        {20.0f, DirectionType::Right},
+        {45.0f, DirectionType::DownRight},
+        {90.0f, DirectionType::Down},
+        {135.0f, DirectionType::DownLeft},
+        {180.0f, DirectionType::Left},
+        {-135.0f, DirectionType::UpLeft},
+        {-90.0f, DirectionType::Up},
+        {-45.0f, DirectionType::UpRight},
+    };
+    bool all8Ok = true;
+    for (const auto& c : cases) {
+        DirectionType out = DirectionType::Up;
+        float str = 0.0f, net = 0.0f;
+        if (!ClassifyDirection(makeRay(c.deg), out, str, net) || out != c.expected) {
+            all8Ok = false;
+        }
+    }
+    DirectionType deadOut = DirectionType::Up;
+    float deadStr = 0.0f, deadNet = 0.0f;
+    const bool deadzoneRejected = !ClassifyDirection(makeRay(26.0f), deadOut, deadStr, deadNet);
+    Check(all8Ok && deadzoneRejected, "8-direction classification and 26-deg deadzone buffer work cleanly");
+
+    // 2. Full 39-rule preset catalog: Green 1F DownLeft=Undo, UpRight=Redo; Green 2F=Shift+Arrows;
+    //    Yellow 2F=Backspace/Delete/Enter/Esc; Red 2F Down=LockScreen.
+    AppConfig cfg;
+    const auto& catalog = GetCommonPresetCatalog();
+    std::vector<size_t> allIdx(catalog.size());
+    for (size_t i = 0; i < catalog.size(); ++i) allIdx[i] = i;
+    size_t skipped = 0;
+    AddSelectedPresets(cfg, allIdx, skipped);
+
+    auto evalRay = [&](TriggerChannel ch, int fingers, float deg) {
+        CompletedStroke cs;
+        cs.triggerChannel = ch;
+        cs.fingerCount = fingers;
+        cs.points = makeRay(deg);
+        return EvaluateCompletedStroke(cs, L"notepad.exe", cfg.rules, 0.72f);
+    };
+
+    const auto rUndo = evalRay(TriggerChannel::Green, 1, 135.0f);
+    const auto rRedo = evalRay(TriggerChannel::Green, 1, -45.0f);
+    const auto rSelRight = evalRay(TriggerChannel::Green, 2, 0.0f);
+    const auto rBack = evalRay(TriggerChannel::Yellow, 2, 180.0f);
+    const auto rDel = evalRay(TriggerChannel::Yellow, 2, 0.0f);
+    const auto rEnter = evalRay(TriggerChannel::Yellow, 2, -90.0f);
+    const auto rEsc = evalRay(TriggerChannel::Yellow, 2, 90.0f);
+    const auto rLock = evalRay(TriggerChannel::Red, 2, 90.0f);
+
+    Check(rUndo.matched && cfg.rules[static_cast<size_t>(rUndo.ruleIndex)].hotkey.vk == 'Z' &&
+          rRedo.matched && cfg.rules[static_cast<size_t>(rRedo.ruleIndex)].hotkey.vk == 'Y' &&
+          rSelRight.matched && cfg.rules[static_cast<size_t>(rSelRight.ruleIndex)].hotkey.shift &&
+          cfg.rules[static_cast<size_t>(rSelRight.ruleIndex)].hotkey.vk == VK_RIGHT,
+          "Green 1F DownLeft/UpRight match Undo/Redo and Green 2F Right matches Shift+Right");
+
+    Check(rBack.matched && cfg.rules[static_cast<size_t>(rBack.ruleIndex)].hotkey.vk == VK_BACK &&
+          rDel.matched && cfg.rules[static_cast<size_t>(rDel.ruleIndex)].hotkey.vk == VK_DELETE &&
+          rEnter.matched && cfg.rules[static_cast<size_t>(rEnter.ruleIndex)].hotkey.vk == VK_RETURN &&
+          rEsc.matched && cfg.rules[static_cast<size_t>(rEsc.ruleIndex)].hotkey.vk == VK_ESCAPE &&
+          rLock.matched && cfg.rules[static_cast<size_t>(rLock.ruleIndex)].hotkey.win &&
+          cfg.rules[static_cast<size_t>(rLock.ruleIndex)].hotkey.vk == 'L',
+          "Yellow 2F matches Backspace/Delete/Enter/Esc and Red 2F Down matches Win+L");
+
+    // 3. Diagonal long swipe (45 deg) never engages ContinuousArrowController.
+    {
+        ContinuousArrowController ctl;
+        bool engaged = false;
+        const auto diag = makeRay(135.0f, 0.36f);
+        for (size_t i = 0; i < diag.size(); ++i) {
+            if (ctl.OnPoint(diag[i], 100 + static_cast<uint64_t>(i) * 25).engaged) engaged = true;
+        }
+        Check(!engaged, "Diagonal Undo/Redo swipe never engages continuous arrow mode");
+    }
+
+    // 4. Yellow 2F single-direction repeat: Left (Backspace) repeats only Left even if finger jitters right/up,
+    //    and dragging Up (Enter) NEVER engages continuous mode.
+    {
+        const auto masks = CollectContinuousDirectionMasks(cfg.rules, TriggerChannel::Yellow, 2, L"notepad.exe");
+        ContinuousArrowController ctlUp;
+        bool upEngaged = false;
+        for (int i = 0; i <= 30; ++i) {
+            const auto ev = ctlUp.OnPoint({0.5f, 0.7f - 0.01f * static_cast<float>(i)},
+                                          100 + static_cast<uint64_t>(i) * 16,
+                                          masks.allowedMask, masks.singleDirOnlyMask);
+            if (ev.engaged || ev.fireNow) upEngaged = true;
+        }
+
+        ContinuousArrowController ctlLeft;
+        int leftFires = 0;
+        bool anyNonLeftFire = false;
+        uint64_t t = 100;
+        for (int i = 0; i <= 30; ++i) {
+            const auto ev = ctlLeft.OnPoint({0.80f - 0.01f * static_cast<float>(i), 0.50f},
+                                            t, masks.allowedMask, masks.singleDirOnlyMask);
+            t += 16;
+            if (ev.fireNow) {
+                if (ev.direction == DirectionType::Left) ++leftFires;
+                else anyNonLeftFire = true;
+            }
+        }
+        // Pull back right and jitter up/down after engaging Left: must NOT fire Right/Up/Down!
+        for (int i = 1; i <= 15; ++i) {
+            const auto ev = ctlLeft.OnPoint({0.50f + 0.01f * static_cast<float>(i), 0.50f - 0.008f * static_cast<float>(i)},
+                                            t, masks.allowedMask, masks.singleDirOnlyMask);
+            t += 16;
+            if (ev.fireNow && ev.direction != DirectionType::Left) {
+                anyNonLeftFire = true;
+            }
+        }
+        // Hold still -> should continue repeating Left (Backspace).
+        const auto holdEv = ctlLeft.OnTick(t + 300, masks.allowedMask, masks.singleDirOnlyMask);
+        if (holdEv.fireNow && holdEv.direction == DirectionType::Left) ++leftFires;
+        if (holdEv.fireNow && holdEv.direction != DirectionType::Left) anyNonLeftFire = true;
+
+        Check(!upEngaged && ctlLeft.IsEngaged() && leftFires >= 4 && !anyNonLeftFire,
+              "Yellow 2F Left repeats Backspace single-direction only, and Up (Enter) never enters repeat mode",
+              "leftFires=" + std::to_string(leftFires));
+    }
+}
+
+void TestTapDoubleTapAndMouseActions() {
+    // 1. Channel 1-finger tap emits isTap=true.
+    {
+        MultiTouchStrokeTracker tr;
+        tr.SetAllowSingleFingerAnywhere(true);
+        CompletedStroke cs;
+        TouchFrame f1{100, 16.0f / 9.0f, {{1, 0.70f, 0.45f}}};
+        TouchFrame f2{135, 16.0f / 9.0f, {{1, 0.703f, 0.452f}}};
+        TouchFrame up{150, 16.0f / 9.0f, {}};
+        tr.PushFrame(f1, cs);
+        tr.PushFrame(f2, cs);
+        const bool emitted = tr.PushFrame(up, cs);
+        Check(emitted && cs.isTap && cs.tapCount == 1 && cs.fingerCount == 1 && !cs.points.empty(),
+              "Channel 1-finger quick tap emits isTap=true");
+    }
+
+    // 2. 2-finger quick tap emits isTap=true, while 2-finger pinch-to-zoom is rejected as NOT a tap.
+    {
+        MultiTouchStrokeTracker trTap;
+        CompletedStroke csTap;
+        TouchFrame t1{100, 16.0f / 9.0f, {{1, 0.60f, 0.50f}, {2, 0.70f, 0.50f}}};
+        TouchFrame t2{140, 16.0f / 9.0f, {{1, 0.602f, 0.501f}, {2, 0.701f, 0.499f}}};
+        TouchFrame tUp{160, 16.0f / 9.0f, {}};
+        trTap.PushFrame(t1, csTap);
+        trTap.PushFrame(t2, csTap);
+        const bool tapEmitted = trTap.PushFrame(tUp, csTap);
+
+        MultiTouchStrokeTracker trPinch;
+        CompletedStroke csPinch;
+        TouchFrame p1{100, 16.0f / 9.0f, {{1, 0.60f, 0.50f}, {2, 0.70f, 0.50f}}};
+        TouchFrame p2{140, 16.0f / 9.0f, {{1, 0.52f, 0.50f}, {2, 0.78f, 0.50f}}};
+        TouchFrame pUp{170, 16.0f / 9.0f, {}};
+        trPinch.PushFrame(p1, csPinch);
+        trPinch.PushFrame(p2, csPinch);
+        const bool pinchEmitted = trPinch.PushFrame(pUp, csPinch);
+
+        Check(tapEmitted && csTap.isTap && csTap.fingerCount == 2 && !pinchEmitted,
+              "2-finger tap emits isTap=true while stationary-centroid pinch-to-zoom is rejected");
+    }
+
+    // 3. TapDisambiguator: immediate single tap, double tap combine, distance rejection, timeout flush.
+    {
+        TapDisambiguator dis;
+        CompletedStroke tap1;
+        tap1.triggerChannel = TriggerChannel::Yellow;
+        tap1.fingerCount = 1;
+        tap1.isTap = true;
+        tap1.tapCount = 1;
+        tap1.points = {{0.60f, 0.40f}};
+
+        // No DoubleTap rule -> immediate fire
+        const auto imm = dis.SubmitTap(tap1, 1000, false);
+        Check(imm.size() == 1 && imm[0].tapCount == 1 && !dis.HasPending(),
+              "TapDisambiguator fires single tap immediately when no DoubleTap rule exists");
+
+        // DoubleTap rule exists -> buffer 1st tap, merge 2nd close tap into DoubleTap
+        const auto buf1 = dis.SubmitTap(tap1, 2000, true);
+        CompletedStroke tap2 = tap1;
+        tap2.points = {{0.61f, 0.41f}};
+        const auto merged = dis.SubmitTap(tap2, 2150, true);
+        Check(buf1.empty() && merged.size() == 1 && merged[0].tapCount == 2 && !dis.HasPending(),
+              "TapDisambiguator combines two nearby taps within 280ms into DoubleTap");
+
+        // Single tap timeout flushes cleanly
+        dis.SubmitTap(tap1, 3000, true);
+        CompletedStroke timedOut;
+        const bool notYet = dis.PollTimeout(3200, timedOut);
+        const bool flushed = dis.PollTimeout(3280, timedOut);
+        Check(!notYet && flushed && timedOut.tapCount == 1 && !dis.HasPending(),
+              "TapDisambiguator flushes pending single tap after 280ms window");
+    }
+
+    // 4. EvaluateCompletedStroke matches Tap vs DoubleTap + JSON round-trip preserves new enums.
+    {
+        GestureRule rTap;
+        rTap.id = 1;
+        rTap.name = L"左键单击";
+        rTap.enabled = true;
+        rTap.triggerChannel = TriggerChannel::Yellow;
+        rTap.fingerCount = 1;
+        rTap.kind = GestureKind::Tap;
+        rTap.actionType = ActionType::MouseLeftClick;
+
+        GestureRule rDbl;
+        rDbl.id = 2;
+        rDbl.name = L"左键双击";
+        rDbl.enabled = true;
+        rDbl.triggerChannel = TriggerChannel::Yellow;
+        rDbl.fingerCount = 1;
+        rDbl.kind = GestureKind::DoubleTap;
+        rDbl.actionType = ActionType::MouseLeftDoubleClick;
+
+        GestureRule rRight;
+        rRight.id = 3;
+        rRight.name = L"右键单击";
+        rRight.enabled = true;
+        rRight.triggerChannel = TriggerChannel::Yellow;
+        rRight.fingerCount = 2;
+        rRight.kind = GestureKind::Tap;
+        rRight.actionType = ActionType::MouseRightClick;
+
+        CompletedStroke s1;
+        s1.triggerChannel = TriggerChannel::Yellow;
+        s1.fingerCount = 1;
+        s1.isTap = true;
+        s1.tapCount = 1;
+        s1.points = {{0.5f, 0.5f}};
+        const auto res1 = EvaluateCompletedStroke(s1, L"explorer.exe", {rTap, rDbl, rRight}, 0.72f);
+
+        CompletedStroke s2 = s1;
+        s2.tapCount = 2;
+        const auto res2 = EvaluateCompletedStroke(s2, L"explorer.exe", {rTap, rDbl, rRight}, 0.72f);
+
+        CompletedStroke s3 = s1;
+        s3.fingerCount = 2;
+        const auto res3 = EvaluateCompletedStroke(s3, L"explorer.exe", {rTap, rDbl, rRight}, 0.72f);
+
+        Check(res1.matched && res1.ruleIndex == 0 &&
+              res2.matched && res2.ruleIndex == 1 &&
+              res3.matched && res3.ruleIndex == 2,
+              "EvaluateCompletedStroke matches 1F Tap, 1F DoubleTap, and 2F Tap accurately");
+
+        AppConfig cfg;
+        cfg.rules = {rTap, rDbl, rRight};
+        GestureRule diagRule;
+        diagRule.id = 4;
+        diagRule.name = L"撤销斜滑";
+        diagRule.triggerChannel = TriggerChannel::Green;
+        diagRule.fingerCount = 1;
+        diagRule.kind = GestureKind::Direction;
+        diagRule.direction = DirectionType::DownLeft;
+        diagRule.actionType = ActionType::MouseRightDoubleClick;
+        cfg.rules.push_back(diagRule);
+
+        AppConfig loaded;
+        std::wstring err;
+        const bool ok = DeserializeConfigJson(SerializeConfigJson(cfg), loaded, err);
+        Check(ok && loaded.rules.size() == 4 &&
+              loaded.rules[0].kind == GestureKind::Tap && loaded.rules[0].actionType == ActionType::MouseLeftClick &&
+              loaded.rules[1].kind == GestureKind::DoubleTap && loaded.rules[1].actionType == ActionType::MouseLeftDoubleClick &&
+              loaded.rules[2].actionType == ActionType::MouseRightClick &&
+              loaded.rules[3].direction == DirectionType::DownLeft && loaded.rules[3].actionType == ActionType::MouseRightDoubleClick,
+              "Config JSON round-trip preserves Tap, DoubleTap, diagonal directions, and Mouse click actions");
+    }
+}
+
 int main() {
     TestBuiltinShapesWithJitterAndTilt();
     TestFalsePositiveRejection();
@@ -1390,6 +1685,8 @@ int main() {
     TestNewShapesAndFullCrossConfusion();
     TestTriggerChannelAndForceFinish();
     TestContinuousArrowAndJoystickHint();
+    TestDiagonalDirectionsAndChannelTwoFinger();
+    TestTapDoubleTapAndMouseActions();
 
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;
