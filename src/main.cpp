@@ -120,6 +120,7 @@ void ReleaseActiveTriggerChannel() {
         KillTimer(g_ctx.hostHwnd, kTapFlushTimerId);
     }
     CancelTriggerBarColorHold();
+    ClearTriggerBarTintScrollHole();
     g_ctx.arrowController.Reset();
     g_ctx.tapDisambiguator.Reset();
     g_ctx.arrowActiveFingers = 0;
@@ -295,12 +296,27 @@ void OnTriggerBarChannelDrawFrame(const TouchFrame& drawingFrame) {
         g_ctx.arrowActiveFingers = 0;
         g_ctx.arrowModeSuppressesRelease = false;
         g_hasContinuousToast = false;
+        ClearTriggerBarTintScrollHole();
         ClearTriggerBarLiveTrail();
         if (!wasArrowMode) {
             completed.triggerChannel = g_ctx.activeChannel;
             HandleCompletedStrokeWithTapSupport(&g_ctx, completed, g_ctx.lastRealFgHwnd, g_ctx.lastRealFgExe);
         }
     }
+}
+
+POINT StrokePointToScreenPixel(const Point2D& pt, float screenAspect) {
+    const int sw = std::max(1, GetSystemMetrics(SM_CXSCREEN));
+    const int sh = std::max(1, GetSystemMetrics(SM_CYSCREEN));
+    const float aspect = (screenAspect > 0.1f)
+        ? screenAspect
+        : (static_cast<float>(sw) / static_cast<float>(sh));
+    const float nx = std::clamp(pt.x / aspect, 0.0f, 1.0f);
+    const float ny = std::clamp(pt.y, 0.0f, 1.0f);
+    return {
+        std::clamp(static_cast<int>(std::lround(nx * static_cast<float>(sw))), 0, sw - 1),
+        std::clamp(static_cast<int>(std::lround(ny * static_cast<float>(sh))), 0, sh - 1)
+    };
 }
 
 void OnTriggerBarChannelHoldEnd() {
@@ -320,6 +336,7 @@ void OnTriggerBarChannelHoldEnd() {
     g_ctx.arrowModeSuppressesRelease = false;
     g_hasContinuousToast = false;
     g_ctx.holdHintVisible = false;
+    ClearTriggerBarTintScrollHole();
     const bool finished = g_ctx.channelTracker.ForceFinish(GetTickCount64(), completed);
     g_ctx.activeChannel = TriggerChannel::None;
     g_ctx.activeHoldContactId = 0;
@@ -345,7 +362,22 @@ void DispatchContinuousArrowStep(AppContext* ctx,
     const auto& rule = ctx->config.rules[static_cast<size_t>(idx)];
     std::wstring err;
     const uint64_t nowMs = GetTickCount64();
-    if (ExecuteHotkeyImmediate(rule.hotkey, fgHwnd, err)) {
+    bool ok = false;
+    if (IsMouseScrollAction(rule.actionType)) {
+        const auto& liveStroke = ctx->channelTracker.LiveCentroidStroke();
+        const float aspect = static_cast<float>(std::max(1, GetSystemMetrics(SM_CXSCREEN))) /
+                             static_cast<float>(std::max(1, GetSystemMetrics(SM_CYSCREEN)));
+        if (!liveStroke.empty()) {
+            const POINT startPt = StrokePointToScreenPixel(liveStroke.front(), aspect);
+            SetTriggerBarTintScrollHole(startPt.x, startPt.y);
+            ok = ExecuteMouseScrollImmediate(rule.actionType, 1, fgHwnd, err, &startPt);
+        } else {
+            ok = ExecuteMouseScrollImmediate(rule.actionType, 1, fgHwnd, err, nullptr);
+        }
+    } else {
+        ok = ExecuteHotkeyImmediate(rule.hotkey, fgHwnd, err);
+    }
+    if (ok) {
         ctx->lastMatched = true;
         ctx->lastDiagnosticText = L"持续滑动: " + RuleActionDisplayText(rule);
         if (ctx->config.toastEnabled) {
@@ -420,7 +452,9 @@ void ProcessCompletedStroke(AppContext* ctx, const CompletedStroke& stroke, HWND
     if (res.matched && res.ruleIndex >= 0 && static_cast<size_t>(res.ruleIndex) < ctx->config.rules.size()) {
         const auto& rule = ctx->config.rules[static_cast<size_t>(res.ruleIndex)];
         const uint64_t nowMs = GetTickCount64();
-        const uint64_t cooldownMs = IsMouseClickAction(rule.actionType) ? kMouseClickCooldownMs : kRuleCooldownMs;
+        const uint64_t cooldownMs = (IsMouseClickAction(rule.actionType) || IsMouseScrollAction(rule.actionType))
+            ? kMouseClickCooldownMs
+            : kRuleCooldownMs;
         if (rule.id == g_lastTriggeredRuleId && nowMs >= g_lastTriggeredTickMs &&
             (nowMs - g_lastTriggeredTickMs) < cooldownMs) {
             LogLine(L"防抖忽略短时重复触发 [" + rule.name + L"]");
@@ -432,17 +466,12 @@ void ProcessCompletedStroke(AppContext* ctx, const CompletedStroke& stroke, HWND
 
         POINT clickPt = {};
         const POINT* clickPtPtr = nullptr;
-        const bool isMouseAct = IsMouseClickAction(rule.actionType);
+        const bool isMouseClick = IsMouseClickAction(rule.actionType);
+        const bool isMouseScroll = IsMouseScrollAction(rule.actionType);
+        const bool isMouseAct = isMouseClick || isMouseScroll;
         if (isMouseAct && !stroke.points.empty()) {
-            const int sw = std::max(1, GetSystemMetrics(SM_CXSCREEN));
-            const int sh = std::max(1, GetSystemMetrics(SM_CYSCREEN));
-            const float aspect = (stroke.screenAspect > 0.1f)
-                ? stroke.screenAspect
-                : (static_cast<float>(sw) / static_cast<float>(sh));
-            const float nx = std::clamp(stroke.points.back().x / aspect, 0.0f, 1.0f);
-            const float ny = std::clamp(stroke.points.back().y, 0.0f, 1.0f);
-            clickPt.x = std::clamp(static_cast<int>(std::lround(nx * static_cast<float>(sw))), 0, sw - 1);
-            clickPt.y = std::clamp(static_cast<int>(std::lround(ny * static_cast<float>(sh))), 0, sh - 1);
+            const Point2D& targetNorm = isMouseScroll ? stroke.points.front() : stroke.points.back();
+            clickPt = StrokePointToScreenPixel(targetNorm, stroke.screenAspect);
             clickPtPtr = &clickPt;
         }
 

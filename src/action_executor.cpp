@@ -417,6 +417,51 @@ void SendMouseClickWorker(POINT targetPt, bool rightButton, bool doubleClick) {
     }
 }
 
+bool SendMouseScrollInput(const MouseScrollSpec& spec, const POINT* targetPt) {
+    if (!spec.valid || spec.delta == 0) {
+        return false;
+    }
+
+    if (targetPt) {
+        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+        const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        const LONG absX = std::clamp<LONG>(
+            static_cast<LONG>(std::llround((static_cast<double>(targetPt->x - vx) * 65535.0) /
+                                           static_cast<double>(std::max(1, vw - 1)))),
+            0, 65535);
+        const LONG absY = std::clamp<LONG>(
+            static_cast<LONG>(std::llround((static_cast<double>(targetPt->y - vy) * 65535.0) /
+                                           static_cast<double>(std::max(1, vh - 1)))),
+            0, 65535);
+        SetCursorPos(targetPt->x, targetPt->y);
+        INPUT moveInp = {};
+        moveInp.type = INPUT_MOUSE;
+        moveInp.mi.dx = absX;
+        moveInp.mi.dy = absY;
+        moveInp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        SendInput(1, &moveInp, sizeof(INPUT));
+    }
+
+    INPUT wheelInp = {};
+    wheelInp.type = INPUT_MOUSE;
+    wheelInp.mi.dwFlags = spec.horizontal ? MOUSEEVENTF_HWHEEL : MOUSEEVENTF_WHEEL;
+    wheelInp.mi.mouseData = static_cast<DWORD>(spec.delta);
+    return SendInput(1, &wheelInp, sizeof(INPUT)) == 1;
+}
+
+void SendMouseScrollWorker(POINT targetPt, MouseScrollSpec spec) {
+    Sleep(14);
+    if (!SendMouseScrollInput(spec, &targetPt)) {
+        LogLine(L"SendInput 未能发送鼠标滚轮事件 (err=" + std::to_wstring(GetLastError()) + L")");
+    }
+    Sleep(35);
+    if (g_mouseClickFinishFn) {
+        g_mouseClickFinishFn();
+    }
+}
+
 bool ToggleTouchKeyboardImpl(std::wstring& outError) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const bool needUninit = SUCCEEDED(hr);
@@ -719,6 +764,7 @@ BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
 
 const std::vector<VirtualKeyOption>& GetVirtualKeyCatalog() {
     static const std::vector<VirtualKeyOption> kCatalog = {
+        {0, L"（无主键 · 仅修饰键）"},
         // Letters A-Z
         {'A', L"A"}, {'B', L"B"}, {'C', L"C"}, {'D', L"D"}, {'E', L"E"}, {'F', L"F"},
         {'G', L"G"}, {'H', L"H"}, {'I', L"I"}, {'J', L"J"}, {'K', L"K"}, {'L', L"L"},
@@ -772,7 +818,6 @@ const std::vector<VirtualKeyOption>& GetVirtualKeyCatalog() {
         {VK_VOLUME_MUTE, L"静音"},
         // System
         {VK_SNAPSHOT, L"PrtSc"},
-        {0, L"（仅修饰键 / 无主键）"},
     };
     return kCatalog;
 }
@@ -825,6 +870,10 @@ std::wstring ActionTypeDisplayName(ActionType actionType) {
     case ActionType::MouseLeftDoubleClick: return L"鼠标左键双击（点击处）";
     case ActionType::MouseRightClick: return L"鼠标右键单击（点击处）";
     case ActionType::MouseRightDoubleClick: return L"鼠标右键双击（点击处）";
+    case ActionType::MouseScrollDown: return L"鼠标向下滚动（看下方 · 对应上滑）";
+    case ActionType::MouseScrollUp: return L"鼠标向上滚动（看上方 · 对应下滑）";
+    case ActionType::MouseScrollRight: return L"鼠标向右滚动（看右侧 · 对应左滑）";
+    case ActionType::MouseScrollLeft: return L"鼠标向左滚动（看左侧 · 对应右滑）";
     }
     return L"未知动作";
 }
@@ -982,6 +1031,57 @@ bool IsMouseClickAction(ActionType actionType) {
            actionType == ActionType::MouseRightDoubleClick;
 }
 
+bool IsMouseScrollAction(ActionType actionType) {
+    return actionType == ActionType::MouseScrollDown ||
+           actionType == ActionType::MouseScrollUp ||
+           actionType == ActionType::MouseScrollRight ||
+           actionType == ActionType::MouseScrollLeft;
+}
+
+MouseScrollSpec GetMouseScrollSpec(ActionType actionType, int notches) {
+    const int n = std::max(1, notches);
+    switch (actionType) {
+    case ActionType::MouseScrollDown:
+        return {true, false, -WHEEL_DELTA * n};
+    case ActionType::MouseScrollUp:
+        return {true, false, WHEEL_DELTA * n};
+    case ActionType::MouseScrollRight:
+        return {true, true, WHEEL_DELTA * n};
+    case ActionType::MouseScrollLeft:
+        return {true, true, -WHEEL_DELTA * n};
+    default:
+        return {};
+    }
+}
+
+bool ExecuteMouseScrollImmediate(ActionType actionType, int notches, HWND foregroundHwnd,
+                                 std::wstring& outError, const POINT* targetScreenPt) {
+    outError.clear();
+    const MouseScrollSpec spec = GetMouseScrollSpec(actionType, notches);
+    if (!spec.valid) {
+        outError = L"未知滚动方向";
+        return false;
+    }
+    POINT pt = {};
+    if (targetScreenPt) {
+        pt = *targetScreenPt;
+    } else if (!GetCursorPos(&pt)) {
+        outError = L"无法获取滚动坐标";
+        return false;
+    }
+    HWND underPt = WindowFromPoint(pt);
+    HWND targetTop = underPt ? GetAncestor(underPt, GA_ROOT) : foregroundHwnd;
+    if (!IsProcessElevated() && targetTop && IsWindowProcessElevated(targetTop)) {
+        outError = L"滚动位置的目标窗口为管理员权限，请点击“以管理员重启”";
+        return false;
+    }
+    if (!SendMouseScrollInput(spec, &pt)) {
+        outError = L"SendInput 未能发送鼠标滚轮事件 (err=" + std::to_wstring(GetLastError()) + L")";
+        return false;
+    }
+    return true;
+}
+
 bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstring& outError) {
     outError.clear();
     if (!IsProcessElevated() && foregroundHwnd && IsWindowProcessElevated(foregroundHwnd)) {
@@ -1122,6 +1222,29 @@ bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& o
         LogLine(L"动作通道 [MouseClick] " + ActionTypeDisplayName(rule.actionType) +
                 L" @(" + std::to_wstring(pt.x) + L"," + std::to_wstring(pt.y) + L")");
         std::thread([pt, rightBtn, dbl]() { SendMouseClickWorker(pt, rightBtn, dbl); }).detach();
+        return true;
+    }
+    case ActionType::MouseScrollDown:
+    case ActionType::MouseScrollUp:
+    case ActionType::MouseScrollRight:
+    case ActionType::MouseScrollLeft: {
+        POINT pt = {};
+        if (clickScreenPt) {
+            pt = *clickScreenPt;
+        } else if (!GetCursorPos(&pt)) {
+            outError = L"无法获取滚动坐标";
+            return false;
+        }
+        HWND underPt = WindowFromPoint(pt);
+        HWND targetTop = underPt ? GetAncestor(underPt, GA_ROOT) : foregroundHwnd;
+        if (!IsProcessElevated() && targetTop && IsWindowProcessElevated(targetTop)) {
+            outError = L"滚动位置的目标窗口为管理员权限，请点击“以管理员重启”";
+            return false;
+        }
+        const MouseScrollSpec spec = GetMouseScrollSpec(rule.actionType, 3);
+        LogLine(L"动作通道 [MouseScroll] " + ActionTypeDisplayName(rule.actionType) +
+                L" @(" + std::to_wstring(pt.x) + L"," + std::to_wstring(pt.y) + L")");
+        std::thread([pt, spec]() { SendMouseScrollWorker(pt, spec); }).detach();
         return true;
     }
     }

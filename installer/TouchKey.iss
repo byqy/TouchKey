@@ -16,6 +16,7 @@ SolidCompression=yes
 WizardStyle=modern
 AppMutex=Local\TouchKey_SingleInstance_Mutex
 CloseApplications=yes
+SetupIconFile=..\assets\touchkey.ico
 UninstallDisplayIcon={app}\TouchKey.exe
 
 [Languages]

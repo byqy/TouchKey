@@ -78,6 +78,9 @@ std::vector<TouchContact> g_pointerDrawContacts;
 std::vector<POINT> g_trailPts;
 RECT g_lastTrailBounds = {};
 bool g_hasTrailBounds = false;
+int g_scrollHoleX = 0;
+int g_scrollHoleY = 0;
+bool g_hasScrollHole = false;
 
 int S(int px) {
     return MulDiv(px, static_cast<int>(g_dpi), 96);
@@ -1292,6 +1295,7 @@ void SetTriggerBarActiveChannel(TriggerChannel ch,
     const int sh = ScreenH();
 
     if (ch == TriggerChannel::None) {
+        ClearTriggerBarTintScrollHole();
         SetTriggerBarTintClickThrough(false);
         ClearTriggerBarLiveTrail();
         if (g_tintHwnd) ShowWindow(g_tintHwnd, SW_HIDE);
@@ -1303,6 +1307,7 @@ void SetTriggerBarActiveChannel(TriggerChannel ch,
         return;
     }
 
+    ClearTriggerBarTintScrollHole();
     SetTriggerBarTintClickThrough(false);
     ClearTriggerBarLiveTrail();
 
@@ -1429,6 +1434,47 @@ void SetTriggerBarTintClickThrough(bool clickThrough) {
         SetWindowPos(g_tintHwnd, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
+}
+
+void SetTriggerBarTintScrollHole(int screenX, int screenY) {
+    if (!g_tintHwnd) {
+        return;
+    }
+    const int sw = ScreenW();
+    const int sh = ScreenH();
+    const int hx = std::clamp(screenX, 0, sw - 1);
+    const int hy = std::clamp(screenY, 0, sh - 1);
+    if (g_hasScrollHole && g_scrollHoleX == hx && g_scrollHoleY == hy) {
+        return;
+    }
+    HRGN fullRgn = CreateRectRgn(0, 0, sw, sh);
+    if (!fullRgn) {
+        return;
+    }
+    const int x0 = std::max(0, hx - 3);
+    const int y0 = std::max(0, hy - 3);
+    const int x1 = std::min(sw, hx + 4);
+    const int y1 = std::min(sh, hy + 4);
+    HRGN holeRgn = CreateRectRgn(x0, y0, x1, y1);
+    if (holeRgn) {
+        CombineRgn(fullRgn, fullRgn, holeRgn, RGN_DIFF);
+        DeleteObject(holeRgn);
+    }
+    // Windows owns fullRgn once SetWindowRgn succeeds; only delete on failure.
+    if (SetWindowRgn(g_tintHwnd, fullRgn, FALSE) == 0) {
+        DeleteObject(fullRgn);
+        return;
+    }
+    g_scrollHoleX = hx;
+    g_scrollHoleY = hy;
+    g_hasScrollHole = true;
+}
+
+void ClearTriggerBarTintScrollHole() {
+    if (g_tintHwnd && g_hasScrollHole) {
+        SetWindowRgn(g_tintHwnd, nullptr, FALSE);
+    }
+    g_hasScrollHole = false;
 }
 
 } // namespace touchkey

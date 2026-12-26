@@ -45,5 +45,7 @@ void SetTriggerBarJoystickOffset(float dxPx);
 void UpdateTriggerBarLiveTrail(const std::vector<Point2D>& stroke, float screenAspect);
 void ClearTriggerBarLiveTrail();
 void SetTriggerBarTintClickThrough(bool clickThrough);
+void SetTriggerBarTintScrollHole(int screenX, int screenY);
+void ClearTriggerBarTintScrollHole();
 
 } // namespace touchkey

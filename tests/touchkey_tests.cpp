@@ -1667,6 +1667,251 @@ void TestTapDoubleTapAndMouseActions() {
     }
 }
 
+void TestMouseScrollActionsAndContinuousScroll() {
+    // 1. Verify natural-touch wheel delta sign & axis mapping for all 4 scroll actions.
+    const auto sd1 = GetMouseScrollSpec(ActionType::MouseScrollDown, 1);
+    const auto sd3 = GetMouseScrollSpec(ActionType::MouseScrollDown, 3);
+    const auto su1 = GetMouseScrollSpec(ActionType::MouseScrollUp, 1);
+    const auto sr1 = GetMouseScrollSpec(ActionType::MouseScrollRight, 1);
+    const auto sl1 = GetMouseScrollSpec(ActionType::MouseScrollLeft, 1);
+    Check(sd1.valid && !sd1.horizontal && sd1.delta == -WHEEL_DELTA &&
+          sd3.valid && !sd3.horizontal && sd3.delta == -WHEEL_DELTA * 3 &&
+          su1.valid && !su1.horizontal && su1.delta == WHEEL_DELTA &&
+          sr1.valid && sr1.horizontal && sr1.delta == WHEEL_DELTA &&
+          sl1.valid && sl1.horizontal && sl1.delta == -WHEEL_DELTA &&
+          !GetMouseScrollSpec(ActionType::Hotkey, 1).valid,
+          "GetMouseScrollSpec maps natural scroll directions to correct axes and signed deltas");
+
+    // 2. Vertical-only scroll rules are recognized as continuous and ignore horizontal jitter.
+    GestureRule upScroll;
+    upScroll.id = 1;
+    upScroll.name = L"向下滚动";
+    upScroll.enabled = true;
+    upScroll.triggerChannel = TriggerChannel::Yellow;
+    upScroll.fingerCount = 1;
+    upScroll.kind = GestureKind::Direction;
+    upScroll.direction = DirectionType::Up; // natural: swipe up scrolls down
+    upScroll.actionType = ActionType::MouseScrollDown;
+
+    GestureRule downScroll = upScroll;
+    downScroll.id = 2;
+    downScroll.name = L"向上滚动";
+    downScroll.direction = DirectionType::Down; // natural: swipe down scrolls up
+    downScroll.actionType = ActionType::MouseScrollUp;
+
+    GestureRule rightScroll = upScroll;
+    rightScroll.id = 3;
+    rightScroll.name = L"向右滚动";
+    rightScroll.direction = DirectionType::Left; // natural: swipe left scrolls right
+    rightScroll.actionType = ActionType::MouseScrollRight;
+
+    GestureRule leftScroll = upScroll;
+    leftScroll.id = 4;
+    leftScroll.name = L"向左滚动";
+    leftScroll.direction = DirectionType::Right; // natural: swipe right scrolls left
+    leftScroll.actionType = ActionType::MouseScrollLeft;
+
+    const std::vector<GestureRule> vertRules = {upScroll, downScroll};
+    const auto masks = CollectContinuousDirectionMasks(vertRules, TriggerChannel::Yellow, 1, L"chrome.exe");
+    Check(IsMouseScrollDirectionRule(upScroll) &&
+          IsContinuousDirectionRule(upScroll) &&
+          masks.allowedMask == ((1u << static_cast<int>(DirectionType::Up)) |
+                                (1u << static_cast<int>(DirectionType::Down))) &&
+          masks.singleDirOnlyMask == 0,
+          "CollectContinuousDirectionMasks enables vertical-only continuous scroll rules");
+
+    // Swipe up (scroll down), jitter horizontally, then reverse down (scroll up).
+    ContinuousArrowController ctl;
+    int upFires = 0;
+    int downFires = 0;
+    bool anyHorz = false;
+    uint64_t t = 100;
+    for (int i = 0; i <= 30; ++i) {
+        const auto ev = ctl.OnPoint({0.50f, 0.78f - 0.01f * static_cast<float>(i)},
+                                    t, masks.allowedMask, masks.singleDirOnlyMask);
+        t += 16;
+        if (ev.fireNow) {
+            if (ev.direction == DirectionType::Up) ++upFires;
+            else if (ev.direction == DirectionType::Down) ++downFires;
+            else anyHorz = true;
+        }
+    }
+    // Strong horizontal drift while keeping Y steady must NOT emit Left/Right.
+    for (int i = 1; i <= 10; ++i) {
+        const auto ev = ctl.OnPoint({0.50f + 0.015f * static_cast<float>(i), 0.48f},
+                                    t, masks.allowedMask, masks.singleDirOnlyMask);
+        t += 16;
+        if (ev.fireNow && (ev.direction == DirectionType::Left || ev.direction == DirectionType::Right)) {
+            anyHorz = true;
+        }
+    }
+    // Now reverse down -> emits Down (scroll up).
+    for (int i = 1; i <= 12; ++i) {
+        const auto ev = ctl.OnPoint({0.65f, 0.48f + 0.012f * static_cast<float>(i)},
+                                    t, masks.allowedMask, masks.singleDirOnlyMask);
+        t += 16;
+        if (ev.fireNow) {
+            if (ev.direction == DirectionType::Down) ++downFires;
+            else if (ev.direction != DirectionType::Up) anyHorz = true;
+        }
+    }
+    Check(ctl.IsEngaged() && upFires >= 3 && downFires >= 3 && !anyHorz,
+          "Continuous vertical scroll reverses Up<->Down cleanly and ignores horizontal jitter",
+          "up=" + std::to_string(upFires) + " down=" + std::to_string(downFires));
+
+    // 3. Config JSON round-trip preserves all 4 MouseScroll action types.
+    AppConfig cfg;
+    cfg.rules = {upScroll, downScroll, rightScroll, leftScroll};
+    AppConfig loaded;
+    std::wstring err;
+    const bool ok = DeserializeConfigJson(SerializeConfigJson(cfg), loaded, err);
+    Check(ok && loaded.rules.size() == 4 &&
+          loaded.rules[0].actionType == ActionType::MouseScrollDown &&
+          loaded.rules[1].actionType == ActionType::MouseScrollUp &&
+          loaded.rules[2].actionType == ActionType::MouseScrollRight &&
+          loaded.rules[3].actionType == ActionType::MouseScrollLeft,
+          "Config JSON round-trip preserves all 4 MouseScroll action types");
+}
+
+void TestRuleChannelInsertionAndReorder() {
+    auto mkRule = [](uint64_t id, const wchar_t* name, TriggerChannel ch) {
+        GestureRule r;
+        r.id = id;
+        r.name = name;
+        r.enabled = true;
+        r.triggerChannel = ch;
+        r.fingerCount = 1;
+        return r;
+    };
+
+    // 1. InsertRuleAfterSameChannel groups rules by color channel.
+    {
+        std::vector<GestureRule> rules = {
+            mkRule(1, L"G1", TriggerChannel::Green),
+            mkRule(2, L"G2", TriggerChannel::Green),
+            mkRule(3, L"Y1", TriggerChannel::Yellow),
+            mkRule(4, L"R1", TriggerChannel::Red),
+        };
+        const size_t posG = InsertRuleAfterSameChannel(rules, mkRule(5, L"G3", TriggerChannel::Green));
+        const size_t posY = InsertRuleAfterSameChannel(rules, mkRule(6, L"Y2", TriggerChannel::Yellow));
+        const size_t posD = InsertRuleAfterSameChannel(rules, mkRule(7, L"D1", TriggerChannel::None));
+        Check(posG == 2 && posY == 4 && posD == 6 &&
+              rules.size() == 7 &&
+              rules[0].name == L"G1" && rules[1].name == L"G2" && rules[2].name == L"G3" &&
+              rules[3].name == L"Y1" && rules[4].name == L"Y2" &&
+              rules[5].name == L"R1" && rules[6].name == L"D1",
+              "InsertRuleAfterSameChannel inserts after last same-channel rule and appends new channels");
+    }
+
+    // 2. AddSelectedPresets also groups newly added Green presets after existing Green rules.
+    {
+        AppConfig cfg;
+        cfg.rules = {
+            mkRule(1, L"CustomG", TriggerChannel::Green),
+            mkRule(2, L"CustomY", TriggerChannel::Yellow),
+            mkRule(3, L"CustomR", TriggerChannel::Red),
+        };
+        cfg.nextRuleId = 4;
+        size_t skipped = 0;
+        const size_t added = AddSelectedPresets(cfg, {0}, skipped); // index 0 = Green 复制
+        Check(added == 1 && skipped == 0 && cfg.rules.size() == 4 &&
+              cfg.rules[0].name == L"CustomG" &&
+              cfg.rules[1].triggerChannel == TriggerChannel::Green &&
+              cfg.rules[2].name == L"CustomY" &&
+              cfg.rules[3].name == L"CustomR",
+              "AddSelectedPresets places new Green preset immediately after existing Green rules");
+    }
+
+    // 3. MoveRuleInConfig on full list (forward, backward, to end, and no-op).
+    {
+        std::vector<GestureRule> rules = {
+            mkRule(1, L"A", TriggerChannel::Green),
+            mkRule(2, L"B", TriggerChannel::Green),
+            mkRule(3, L"C", TriggerChannel::Yellow),
+            mkRule(4, L"D", TriggerChannel::Red),
+        };
+        const std::vector<size_t> full = {0, 1, 2, 3};
+        const bool noop1 = MoveRuleInConfig(rules, full, 1, 1);
+        const bool noop2 = MoveRuleInConfig(rules, full, 1, 2);
+        const bool fwd = MoveRuleInConfig(rules, full, 0, 2); // -> [B, A, C, D]
+        const bool bwd = MoveRuleInConfig(rules, full, 3, 1); // -> [B, D, A, C]
+        const bool toEnd = MoveRuleInConfig(rules, full, 0, 4); // -> [D, A, C, B]
+        Check(!noop1 && !noop2 && fwd && bwd && toEnd &&
+              rules[0].name == L"D" && rules[1].name == L"A" &&
+              rules[2].name == L"C" && rules[3].name == L"B",
+              "MoveRuleInConfig handles forward, backward, to-end, and no-op moves cleanly");
+    }
+
+    // 4. MoveRuleInConfig on a filtered scope subset preserves non-displayed items.
+    {
+        std::vector<GestureRule> rules = {
+            mkRule(1, L"G0", TriggerChannel::Green),
+            mkRule(2, L"A0", TriggerChannel::Green), // displayed 0 (idx 1)
+            mkRule(3, L"G1", TriggerChannel::Yellow),
+            mkRule(4, L"G2", TriggerChannel::Yellow),
+            mkRule(5, L"A1", TriggerChannel::Yellow), // displayed 1 (idx 4)
+            mkRule(6, L"G3", TriggerChannel::Red),
+            mkRule(7, L"A2", TriggerChannel::Red),    // displayed 2 (idx 6)
+        };
+        const std::vector<size_t> sub = {1, 4, 6};
+        // Move displayed 2 (A2) before displayed 0 (A0): A2 inserted at idx 1.
+        const bool movedUp = MoveRuleInConfig(rules, sub, 2, 0);
+        Check(movedUp &&
+              rules[0].name == L"G0" && rules[1].name == L"A2" && rules[2].name == L"A0" &&
+              rules[3].name == L"G1" && rules[4].name == L"G2" && rules[5].name == L"A1" &&
+              rules[6].name == L"G3",
+              "MoveRuleInConfig reorders correctly within a filtered scope subset");
+    }
+}
+
+void TestModifierOnlyHotkeys() {
+    const auto& catalog = GetVirtualKeyCatalog();
+    Check(!catalog.empty() && catalog.front().vk == 0,
+          "Virtual key catalog lists modifier-only (vk=0) first");
+
+    const HotkeySpec ctrlOnly{true, false, false, false, 0};
+    const HotkeySpec altOnly{false, true, false, false, 0};
+    const HotkeySpec shiftOnly{false, false, true, false, 0};
+    const HotkeySpec winOnly{false, false, false, true, 0};
+    const HotkeySpec ctrlShift{true, false, true, false, 0};
+    Check(FormatHotkeyText(ctrlOnly) == L"Ctrl" &&
+          FormatHotkeyText(altOnly) == L"Alt" &&
+          FormatHotkeyText(shiftOnly) == L"Shift" &&
+          FormatHotkeyText(winOnly) == L"Win" &&
+          FormatHotkeyText(ctrlShift) == L"Ctrl + Shift",
+          "FormatHotkeyText formats modifier-only hotkeys cleanly");
+
+    Check(ClassifyNativeShortcut(ctrlOnly, false) == NativeShortcutKind::None &&
+          ClassifyNativeShortcut(ctrlOnly, true) == NativeShortcutKind::None &&
+          ClassifyNativeShortcut(ctrlShift, false) == NativeShortcutKind::None &&
+          ClassifyNativeShortcut(ctrlShift, true) == NativeShortcutKind::None,
+          "ClassifyNativeShortcut routes Ctrl and Ctrl+Shift only to SendInput");
+
+    AppConfig src;
+    GestureRule r;
+    r.id = src.nextRuleId++;
+    r.name = L"仅Ctrl";
+    r.enabled = true;
+    r.triggerChannel = TriggerChannel::Green;
+    r.fingerCount = 1;
+    r.kind = GestureKind::Tap;
+    r.actionType = ActionType::Hotkey;
+    r.hotkey = ctrlOnly;
+    src.rules.push_back(r);
+
+    const std::string json = SerializeConfigJson(src);
+    AppConfig parsed;
+    std::wstring err;
+    const bool ok = DeserializeConfigJson(json, parsed, err);
+    Check(ok && parsed.rules.size() == 1 &&
+          parsed.rules[0].hotkey.ctrl &&
+          !parsed.rules[0].hotkey.alt &&
+          !parsed.rules[0].hotkey.shift &&
+          !parsed.rules[0].hotkey.win &&
+          parsed.rules[0].hotkey.vk == 0,
+          "Config JSON round-trip preserves modifier-only Ctrl hotkey (vk=0)");
+}
+
 int main() {
     TestBuiltinShapesWithJitterAndTilt();
     TestFalsePositiveRejection();
@@ -1687,6 +1932,9 @@ int main() {
     TestContinuousArrowAndJoystickHint();
     TestDiagonalDirectionsAndChannelTwoFinger();
     TestTapDoubleTapAndMouseActions();
+    TestMouseScrollActionsAndContinuousScroll();
+    TestRuleChannelInsertionAndReorder();
+    TestModifierOnlyHotkeys();
 
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

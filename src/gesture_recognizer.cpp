@@ -1392,15 +1392,17 @@ ContinuousArrowEvent ContinuousArrowController::OnPoint(const Point2D& pt,
         return ev;
     }
 
-    // 4-way arrow scrubbing mode: emit a step whenever finger crosses kArrowStepDist along dominant axis.
-    const float adx = std::fabs(dx);
-    const float ady = std::fabs(dy);
-    if (std::max(adx, ady) < kArrowStepDist) {
+    // 4-way scrubbing mode: emit a step whenever finger crosses kArrowStepDist along an allowed axis.
+    const bool allowHorz = (allowedDirMask & (CardinalBit(DirectionType::Left) | CardinalBit(DirectionType::Right))) != 0;
+    const bool allowVert = (allowedDirMask & (CardinalBit(DirectionType::Up) | CardinalBit(DirectionType::Down))) != 0;
+    const float effAdx = allowHorz ? std::fabs(dx) : -1.0f;
+    const float effAdy = allowVert ? std::fabs(dy) : -1.0f;
+    if (std::max(effAdx, effAdy) < kArrowStepDist) {
         return ev;
     }
 
     DirectionType dir = lastDir_;
-    if (adx >= ady) {
+    if (effAdx >= effAdy) {
         dir = (dx < 0.0f) ? DirectionType::Left : DirectionType::Right;
         anchorPt_.x += (dx < 0.0f) ? -kArrowStepDist : kArrowStepDist;
         anchorPt_.y = pt.y;
@@ -1408,6 +1410,9 @@ ContinuousArrowEvent ContinuousArrowController::OnPoint(const Point2D& pt,
         dir = (dy < 0.0f) ? DirectionType::Up : DirectionType::Down;
         anchorPt_.y += (dy < 0.0f) ? -kArrowStepDist : kArrowStepDist;
         anchorPt_.x = pt.x;
+    }
+    if ((allowedDirMask & CardinalBit(dir)) == 0) {
+        return ev;
     }
     lastPt_ = pt;
     lastDir_ = dir;
@@ -1484,8 +1489,24 @@ bool IsSingleAxisRepeatDirectionRule(const GestureRule& rule) {
     return (vk == 0x08 || vk == 0x2E); // VK_BACK / VK_DELETE
 }
 
+bool IsMouseScrollDirectionRule(const GestureRule& rule) {
+    if (!rule.enabled || rule.kind != GestureKind::Direction) {
+        return false;
+    }
+    const int d = static_cast<int>(rule.direction);
+    if (d < 0 || d >= 4) {
+        return false;
+    }
+    return rule.actionType == ActionType::MouseScrollDown ||
+           rule.actionType == ActionType::MouseScrollUp ||
+           rule.actionType == ActionType::MouseScrollRight ||
+           rule.actionType == ActionType::MouseScrollLeft;
+}
+
 bool IsContinuousDirectionRule(const GestureRule& rule) {
-    return IsArrowDirectionRule(rule) || IsSingleAxisRepeatDirectionRule(rule);
+    return IsArrowDirectionRule(rule) ||
+           IsSingleAxisRepeatDirectionRule(rule) ||
+           IsMouseScrollDirectionRule(rule);
 }
 
 ContinuousDirectionMasks CollectContinuousDirectionMasks(const std::vector<GestureRule>& rules,

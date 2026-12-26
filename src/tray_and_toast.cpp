@@ -57,35 +57,58 @@ HICON CreateAppTrayIcon(bool enabled) {
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-        Gdiplus::GraphicsPath* bg = CreateRoundedRectPath(1.0f, 1.0f, 30.0f, 30.0f, 8.0f);
-        const Gdiplus::Color topColor = enabled ? Gdiplus::Color(255, 37, 130, 246)
-                                                : Gdiplus::Color(255, 118, 126, 138);
-        const Gdiplus::Color botColor = enabled ? Gdiplus::Color(255, 18, 86, 198)
-                                                : Gdiplus::Color(255, 86, 92, 102);
-        Gdiplus::LinearGradientBrush bgBrush(Gdiplus::PointF(0, 0), Gdiplus::PointF(0, 32),
+        // Matching deep slate-navy squircle
+        Gdiplus::GraphicsPath* bg = CreateRoundedRectPath(1.0f, 1.0f, 30.0f, 30.0f, 7.5f);
+        const Gdiplus::Color topColor = enabled ? Gdiplus::Color(255, 30, 41, 59)
+                                                : Gdiplus::Color(255, 71, 85, 105);
+        const Gdiplus::Color botColor = enabled ? Gdiplus::Color(255, 15, 23, 42)
+                                                : Gdiplus::Color(255, 51, 65, 85);
+        Gdiplus::LinearGradientBrush bgBrush(Gdiplus::PointF(0.0f, 1.0f), Gdiplus::PointF(32.0f, 31.0f),
                                              topColor, botColor);
         g.FillPath(&bgBrush, bg);
+        Gdiplus::Pen rimPen(Gdiplus::Color(135, 100, 116, 139), 1.0f);
+        g.DrawPath(&rimPen, bg);
         delete bg;
 
-        // Stylized 'S' gesture wave + touch dot
-        Gdiplus::Pen wavePen(Gdiplus::Color(255, 255, 255, 255), 3.0f);
+        // Left vertical 3-color trigger bar dots (G / Y / R)
+        const float dotX = 9.0f;
+        const float dotR = 2.5f;
+        const float dotYs[3] = {8.8f, 16.0f, 23.2f};
+        const Gdiplus::Color dotCols[3] = {
+            enabled ? Gdiplus::Color(255, 34, 197, 94)  : Gdiplus::Color(255, 148, 163, 184),
+            enabled ? Gdiplus::Color(255, 245, 158, 11) : Gdiplus::Color(255, 148, 163, 184),
+            enabled ? Gdiplus::Color(255, 239, 68, 68)  : Gdiplus::Color(255, 148, 163, 184),
+        };
+        Gdiplus::GraphicsPath* pill = CreateRoundedRectPath(5.0f, 4.8f, 8.0f, 22.4f, 4.0f);
+        Gdiplus::SolidBrush pillBr(Gdiplus::Color(100, 15, 23, 42));
+        g.FillPath(&pillBr, pill);
+        delete pill;
+        for (int i = 0; i < 3; ++i) {
+            Gdiplus::SolidBrush db(dotCols[i]);
+            g.FillEllipse(&db, dotX - dotR, dotYs[i] - dotR, dotR * 2.0f, dotR * 2.0f);
+        }
+
+        // Right sweeping gesture curve + touch endpoint dot
+        Gdiplus::LinearGradientBrush curveBr(
+            Gdiplus::PointF(12.5f, 27.5f), Gdiplus::PointF(27.0f, 5.0f),
+            enabled ? Gdiplus::Color(255, 56, 189, 248) : Gdiplus::Color(255, 148, 163, 184),
+            Gdiplus::Color(255, 248, 250, 252));
+        curveBr.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        Gdiplus::Pen wavePen(&curveBr, 2.8f);
         wavePen.SetStartCap(Gdiplus::LineCapRound);
         wavePen.SetEndCap(Gdiplus::LineCapRound);
         wavePen.SetLineJoin(Gdiplus::LineJoinRound);
         g.DrawBezier(&wavePen,
-                     Gdiplus::PointF(21.5f, 8.5f),
-                     Gdiplus::PointF(7.0f, 5.5f),
-                     Gdiplus::PointF(7.0f, 17.5f),
-                     Gdiplus::PointF(16.0f, 16.0f));
-        g.DrawBezier(&wavePen,
-                     Gdiplus::PointF(16.0f, 16.0f),
-                     Gdiplus::PointF(25.0f, 14.5f),
-                     Gdiplus::PointF(24.0f, 26.5f),
-                     Gdiplus::PointF(10.0f, 23.0f));
+                     Gdiplus::PointF(16.0f, 23.6f),
+                     Gdiplus::PointF(25.2f, 23.0f),
+                     Gdiplus::PointF(15.2f, 14.2f),
+                     Gdiplus::PointF(23.5f, 9.2f));
 
-        Gdiplus::SolidBrush dotBrush(enabled ? Gdiplus::Color(255, 130, 255, 196)
-                                             : Gdiplus::Color(255, 210, 214, 220));
-        g.FillEllipse(&dotBrush, 19.0f, 6.0f, 5.5f, 5.5f);
+        Gdiplus::Pen ringPen(enabled ? Gdiplus::Color(145, 125, 211, 252)
+                                     : Gdiplus::Color(100, 203, 213, 225), 1.0f);
+        g.DrawEllipse(&ringPen, 23.5f - 3.6f, 9.2f - 3.6f, 7.2f, 7.2f);
+        Gdiplus::SolidBrush tipBrush(Gdiplus::Color(255, 248, 250, 252));
+        g.FillEllipse(&tipBrush, 23.5f - 2.0f, 9.2f - 2.0f, 4.0f, 4.0f);
     }
 
     HICON icon = nullptr;

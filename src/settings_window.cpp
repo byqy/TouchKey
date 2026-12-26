@@ -121,6 +121,19 @@ struct ScopeTabItem {
     RECT rc = {};
 };
 
+constexpr wchar_t kDefaultRulesHint[] =
+    L"提示：左侧滑选复选框；长按行或拖右侧 ≡ 调序；开关可点按或横滑";
+constexpr UINT_PTR kRowDragHoldTimerId = 7101;
+constexpr UINT_PTR kRowDragScrollTimerId = 7102;
+constexpr UINT kRowDragHoldMs = 260;
+
+enum class RowTouchMode {
+    None,
+    Armed,
+    TouchScrolling,
+    Dragging,
+};
+
 struct SettingsUiState {
     AppContext* ctx = nullptr;
     HFONT font = nullptr;
@@ -165,7 +178,7 @@ struct SettingsUiState {
     int scopeDragStartX = 0;
     int scopeDragStartScroll = 0;
 
-    // Rules ListView swipe-select & inline toggle switch interaction state
+    // Rules ListView swipe-select, inline toggle switch & long-press drag-reorder state
     bool swipeSelecting = false;
     bool swipeUsingPointer = false;
     UINT32 swipePointerId = 0;
@@ -178,6 +191,22 @@ struct SettingsUiState {
     int switchRow = -1;
     int switchDownX = 0;
     bool switchDragged = false;
+
+    RowTouchMode rowTouchMode = RowTouchMode::None;
+    bool dragUsingPointer = false;
+    UINT32 dragPointerId = 0;
+    int dragRow = -1;
+    int dragDropBefore = -1;
+    POINT dragDownPt = {};
+    int dragLastY = 0;
+    int rowScrollAccumY = 0;
+    int lastTapRow = -1;
+    ULONGLONG lastTapMs = 0;
+    POINT lastTapPt = {};
+    ULONGLONG lastPointerMsgMs = 0;
+    ULONGLONG dragDownMs = 0;
+    ULONGLONG lastDiagRepaintMs = 0;
+    std::wstring lastDiagRenderedText;
 };
 
 struct EditorState {
@@ -1368,16 +1397,18 @@ void LayoutSettingsWindow(SettingsUiState* st, HWND hwnd) {
     const int rightW = std::max(S(240), cw - rightX - mx);
     MoveWindow(st->diagCanvas, rightX, bodyY, rightW, bodyH, TRUE);
 
-    // 4 clean columns: Name (with batch checkbox) | Gesture | Action | Toggle Switch
-    const int wToggle = std::max(S(68), static_cast<int>(innerW * 0.14f));
-    const int remW = std::max(S(240), innerW - wToggle - S(22));
-    const int w0 = static_cast<int>(remW * 0.30f);
+    // 5 clean columns: Name (with batch checkbox) | Gesture | Action | Toggle Switch | Drag Handle
+    const int wDrag = S(44);
+    const int wToggle = std::max(S(64), static_cast<int>(innerW * 0.13f));
+    const int remW = std::max(S(220), innerW - wToggle - wDrag - S(22));
+    const int w0 = static_cast<int>(remW * 0.29f);
     const int w1 = static_cast<int>(remW * 0.33f);
     const int w2 = std::max(S(80), remW - w0 - w1);
     ListView_SetColumnWidth(st->lvRules, 0, w0);
     ListView_SetColumnWidth(st->lvRules, 1, w1);
     ListView_SetColumnWidth(st->lvRules, 2, w2);
     ListView_SetColumnWidth(st->lvRules, 3, wToggle);
+    ListView_SetColumnWidth(st->lvRules, 4, wDrag);
 
     InvalidateRect(hwnd, nullptr, FALSE);
     if (st->scopeTabsHwnd) {
@@ -1457,18 +1488,205 @@ int HitTestRowByY(HWND lv, int y, UINT dpi) {
     return ListView_HitTest(lv, &hti);
 }
 
-bool HandleRulesListDown(HWND lv, SettingsUiState* st, POINT clientPt, bool usingPointer, UINT32 pid) {
-    if (!st || !st->ctx) return false;
+void ConfigureListViewTouchInput(HWND hwnd) {
+    if (!hwnd) return;
+    using SetWindowFeedbackSettingFn = BOOL(WINAPI*)(HWND, FEEDBACK_TYPE, DWORD, UINT32, const VOID*);
+    static auto setFeedback = reinterpret_cast<SetWindowFeedbackSettingFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowFeedbackSetting"));
+    if (setFeedback) {
+        const FEEDBACK_TYPE types[] = {
+            FEEDBACK_TOUCH_PRESSANDHOLD,
+            FEEDBACK_TOUCH_RIGHTTAP,
+        };
+        BOOL disabled = FALSE;
+        for (FEEDBACK_TYPE t : types) {
+            setFeedback(hwnd, t, 0, sizeof(BOOL), &disabled);
+        }
+    }
+
+    constexpr ULONG_PTR kTabletDisableFlags =
+        0x00000001UL | // TABLET_DISABLE_PRESSANDHOLD
+        0x00000008UL | // TABLET_DISABLE_PENTAPFEEDBACK
+        0x00000010UL | // TABLET_DISABLE_PENBARRELFEEDBACK
+        0x00010000UL | // TABLET_DISABLE_FLICKS
+        0x00080000UL | // TABLET_DISABLE_SMOOTHSCROLLING
+        0x00100000UL;  // TABLET_DISABLE_TOUCHSWITCH
+    SetPropW(hwnd, L"MicrosoftTabletPenServiceProperty", reinterpret_cast<HANDLE>(kTabletDisableFlags));
+
+    GESTURECONFIG gc = {};
+    gc.dwID = 0;
+    gc.dwWant = 0;
+    gc.dwBlock = GC_ALLGESTURES;
+    SetGestureConfig(hwnd, 0, 1, &gc, sizeof(gc));
+}
+
+int GetListViewHeaderBottom(HWND lv) {
+    HWND hdr = ListView_GetHeader(lv);
+    if (!hdr) return 0;
+    RECT hrc = {};
+    if (!GetWindowRect(hdr, &hrc)) return 0;
+    return std::max<int>(0, hrc.bottom - hrc.top);
+}
+
+int ComputeDropSlotForY(HWND lv, int clientY, int itemCount) {
+    if (itemCount <= 0) return 0;
+    for (int r = 0; r < itemCount; ++r) {
+        RECT irc = {};
+        if (!ListView_GetItemRect(lv, r, &irc, LVIR_BOUNDS)) {
+            continue;
+        }
+        if (clientY < (irc.top + irc.bottom) / 2) {
+            return r;
+        }
+    }
+    return itemCount;
+}
+
+int GetListViewRowHeight(HWND lv, UINT dpi) {
+    RECT r = {};
+    if (lv && ListView_GetItemRect(lv, 0, &r, LVIR_BOUNDS) && (r.bottom - r.top) > 0) {
+        return r.bottom - r.top;
+    }
+    return std::max<int>(1, Dpi(dpi, 36));
+}
+
+void SelectSingleRuleRow(HWND lv, int row) {
+    if (!lv || row < 0) return;
+    int cur = -1;
+    while ((cur = ListView_GetNextItem(lv, cur, LVNI_SELECTED)) != -1) {
+        if (cur != row) {
+            ListView_SetItemState(lv, cur, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+    }
+    ListView_SetItemState(lv, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+}
+
+bool HitTestRuleRowAndSubItem(HWND lv, POINT clientPt, int& outRow, int& outSubItem, UINT& outFlags) {
+    outRow = -1;
+    outSubItem = 0;
+    outFlags = 0;
+    if (!lv) return false;
+
     LVHITTESTINFO hti = {};
     hti.pt = clientPt;
     const int row = ListView_SubItemHitTest(lv, &hti);
+    if (row >= 0) {
+        outRow = row;
+        outSubItem = hti.iSubItem;
+        outFlags = hti.flags;
+        return true;
+    }
+
+    const int headerBottom = GetListViewHeaderBottom(lv);
+    if (clientPt.y < headerBottom) {
+        return false;
+    }
+
+    const int count = ListView_GetItemCount(lv);
+    for (int r = 0; r < count; ++r) {
+        RECT irc = {};
+        if (!ListView_GetItemRect(lv, r, &irc, LVIR_BOUNDS)) {
+            continue;
+        }
+        if (clientPt.y >= irc.top && clientPt.y < irc.bottom) {
+            outRow = r;
+            outSubItem = 0;
+            // Check subitems 4 down to 1 first because col 0 LVIR_BOUNDS returns the full row rect.
+            for (int c = 4; c >= 1; --c) {
+                RECT src = {};
+                if (ListView_GetSubItemRect(lv, r, c, LVIR_BOUNDS, &src) &&
+                    clientPt.x >= src.left && clientPt.x < src.right) {
+                    outSubItem = c;
+                    break;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void BeginRowDragMode(HWND lv, SettingsUiState* st) {
+    if (!lv || !st) return;
+    st->rowTouchMode = RowTouchMode::Dragging;
+    st->dragDropBefore = st->dragRow;
+    SelectSingleRuleRow(lv, st->dragRow);
+    SetTimer(lv, kRowDragScrollTimerId, 60, nullptr);
+    if (st->lblRulesHint) {
+        SetWindowTextW(st->lblRulesHint, L"拖动排序中：上下移动到目标位置后松手完成调整");
+        InvalidateRect(st->lblRulesHint, nullptr, TRUE);
+    }
+    const int cnt = ListView_GetItemCount(lv);
+    if (cnt > 0) {
+        ListView_RedrawItems(lv, 0, cnt - 1);
+    }
+    InvalidateRect(lv, nullptr, FALSE);
+    UpdateWindow(lv);
+    LogLine(L"规则列表进入拖动排序: row=" + std::to_wstring(st->dragRow) +
+            L", ptr=" + (st->dragUsingPointer ? L"true" : L"false"));
+}
+
+void CancelRowDragState(HWND lv, SettingsUiState* st, bool restoreHint) {
+    if (!st) return;
+    if (lv) {
+        KillTimer(lv, kRowDragHoldTimerId);
+        KillTimer(lv, kRowDragScrollTimerId);
+        if (!st->dragUsingPointer && GetCapture() == lv) {
+            ReleaseCapture();
+        }
+    }
+    const bool wasDragging = (st->rowTouchMode == RowTouchMode::Dragging);
+    st->rowTouchMode = RowTouchMode::None;
+    st->dragRow = -1;
+    st->dragDropBefore = -1;
+    st->rowScrollAccumY = 0;
+    if (restoreHint && st->lblRulesHint) {
+        SetWindowTextW(st->lblRulesHint, kDefaultRulesHint);
+        InvalidateRect(st->lblRulesHint, nullptr, TRUE);
+    }
+    if (wasDragging && lv) {
+        InvalidateRect(lv, nullptr, FALSE);
+    }
+}
+
+bool HandleRulesListDown(HWND lv, SettingsUiState* st, POINT clientPt, bool usingPointer, UINT32 pid) {
+    if (!st || !st->ctx) return false;
+    int row = -1;
+    int subItem = 0;
+    UINT flags = 0;
+    if (!HitTestRuleRowAndSubItem(lv, clientPt, row, subItem, flags)) {
+        return false;
+    }
     size_t ruleIdx = 0;
     if (!TryGetRuleIndexForRow(st, row, ruleIdx)) {
         return false;
     }
 
+    // 0. Drag handle column (col 4, ≡): grab and reorder immediately with 0ms delay.
+    if (subItem == 4) {
+        CancelRowDragState(lv, st, false);
+        if (ListView_GetItemCount(lv) >= 2) {
+            st->dragUsingPointer = usingPointer;
+            st->dragPointerId = pid;
+            st->dragRow = row;
+            st->dragDropBefore = row;
+            st->dragDownPt = clientPt;
+            st->dragLastY = clientPt.y;
+            st->rowScrollAccumY = 0;
+            if (!usingPointer) {
+                SetFocus(lv);
+                SetCapture(lv);
+            }
+            BeginRowDragMode(lv, st);
+            LogLine(L"规则列表手柄按下即拖动: row=" + std::to_wstring(row) +
+                    L", ptr=" + (usingPointer ? L"true" : L"false"));
+        }
+        return true;
+    }
+
     // 1. Toggle switch column (col 3): tap or slide horizontally to enable/disable rule.
-    if (hti.iSubItem == 3) {
+    if (subItem == 3) {
+        CancelRowDragState(lv, st, true);
         st->switchDragging = true;
         st->switchUsingPointer = usingPointer;
         st->switchPointerId = pid;
@@ -1483,7 +1701,8 @@ bool HandleRulesListDown(HWND lv, SettingsUiState* st, POINT clientPt, bool usin
 
     // 2. Left checkbox strip (col 0 state icon / left margin): tap or swipe vertically to batch-select.
     const int checkStripW = Dpi(st->dpi, 36);
-    if (hti.iSubItem == 0 && ((hti.flags & LVHT_ONITEMSTATEICON) || clientPt.x <= checkStripW)) {
+    if (subItem == 0 && ((flags & LVHT_ONITEMSTATEICON) || clientPt.x <= checkStripW)) {
+        CancelRowDragState(lv, st, true);
         st->swipeSelecting = true;
         st->swipeUsingPointer = usingPointer;
         st->swipePointerId = pid;
@@ -1496,7 +1715,31 @@ bool HandleRulesListDown(HWND lv, SettingsUiState* st, POINT clientPt, bool usin
         return true;
     }
 
-    return false;
+    // 3. Body of rule row: intercept directly so WC_LISTVIEWW touch-panning / modal DragDetect cannot hijack it.
+    if (!usingPointer) {
+        SetFocus(lv);
+    }
+    CancelRowDragState(lv, st, false);
+    SelectSingleRuleRow(lv, row);
+    st->rowTouchMode = RowTouchMode::Armed;
+    st->dragUsingPointer = usingPointer;
+    st->dragPointerId = pid;
+    st->dragRow = row;
+    st->dragDropBefore = row;
+    st->dragDownPt = clientPt;
+    st->dragDownMs = GetTickCount64();
+    st->dragLastY = clientPt.y;
+    st->rowScrollAccumY = 0;
+    if (!usingPointer) {
+        SetCapture(lv);
+    }
+    if (ListView_GetItemCount(lv) >= 2) {
+        SetTimer(lv, kRowDragHoldTimerId, kRowDragHoldMs, nullptr);
+    }
+    LogLine(L"规则列表行按下: row=" + std::to_wstring(row) +
+            L", col=" + std::to_wstring(subItem) +
+            L", ptr=" + (usingPointer ? L"true" : L"false"));
+    return true;
 }
 
 bool HandleRulesListMove(HWND lv, SettingsUiState* st, POINT clientPt, bool usingPointer, UINT32 pid) {
@@ -1514,6 +1757,66 @@ bool HandleRulesListMove(HWND lv, SettingsUiState* st, POINT clientPt, bool usin
         if (curRow >= 0 && curRow != st->swipeLastRow) {
             ApplySwipeCheckRange(st, st->swipeLastRow, curRow);
             st->swipeLastRow = curRow;
+        }
+        return true;
+    }
+    if (st->rowTouchMode == RowTouchMode::Dragging && st->dragUsingPointer == usingPointer && (!usingPointer || st->dragPointerId == pid)) {
+        st->dragLastY = clientPt.y;
+        const int count = ListView_GetItemCount(lv);
+        const int slot = ComputeDropSlotForY(lv, clientPt.y, count);
+        if (slot != st->dragDropBefore) {
+            st->dragDropBefore = slot;
+            InvalidateRect(lv, nullptr, FALSE);
+        }
+        return true;
+    }
+    if (st->rowTouchMode == RowTouchMode::TouchScrolling && st->dragUsingPointer == usingPointer && (!usingPointer || st->dragPointerId == pid)) {
+        st->rowScrollAccumY += (st->dragLastY - clientPt.y);
+        st->dragLastY = clientPt.y;
+        const int rowH = GetListViewRowHeight(lv, st->dpi);
+        if (std::abs(st->rowScrollAccumY) >= rowH) {
+            const int steps = st->rowScrollAccumY / rowH;
+            ListView_Scroll(lv, 0, steps * rowH);
+            st->rowScrollAccumY -= steps * rowH;
+        }
+        return true;
+    }
+    if (st->rowTouchMode == RowTouchMode::Armed && st->dragUsingPointer == usingPointer && (!usingPointer || st->dragPointerId == pid)) {
+        if (ListView_GetItemCount(lv) >= 2 && (GetTickCount64() - st->dragDownMs) >= kRowDragHoldMs) {
+            KillTimer(lv, kRowDragHoldTimerId);
+            BeginRowDragMode(lv, st);
+            st->dragLastY = clientPt.y;
+            st->dragDropBefore = ComputeDropSlotForY(lv, clientPt.y, ListView_GetItemCount(lv));
+            InvalidateRect(lv, nullptr, FALSE);
+            return true;
+        }
+        const int dx = clientPt.x - st->dragDownPt.x;
+        const int dy = clientPt.y - st->dragDownPt.y;
+        if (usingPointer) {
+            const int thresh = Dpi(st->dpi, 24);
+            if ((dx * dx + dy * dy) >= (thresh * thresh)) {
+                KillTimer(lv, kRowDragHoldTimerId);
+                st->rowTouchMode = RowTouchMode::TouchScrolling;
+                st->rowScrollAccumY = st->dragDownPt.y - clientPt.y;
+                st->dragLastY = clientPt.y;
+                LogLine(L"规则列表长按转为滑动滚动: row=" + std::to_wstring(st->dragRow) +
+                        L", dx=" + std::to_wstring(dx) + L", dy=" + std::to_wstring(dy));
+                const int rowH = GetListViewRowHeight(lv, st->dpi);
+                if (std::abs(st->rowScrollAccumY) >= rowH) {
+                    const int steps = st->rowScrollAccumY / rowH;
+                    ListView_Scroll(lv, 0, steps * rowH);
+                    st->rowScrollAccumY -= steps * rowH;
+                }
+            }
+        } else {
+            const int thresh = Dpi(st->dpi, 8);
+            if (ListView_GetItemCount(lv) >= 2 && (dx * dx + dy * dy) >= (thresh * thresh)) {
+                KillTimer(lv, kRowDragHoldTimerId);
+                BeginRowDragMode(lv, st);
+                st->dragLastY = clientPt.y;
+                st->dragDropBefore = ComputeDropSlotForY(lv, clientPt.y, ListView_GetItemCount(lv));
+                InvalidateRect(lv, nullptr, FALSE);
+            }
         }
         return true;
     }
@@ -1545,6 +1848,61 @@ bool HandleRulesListUp(HWND lv, SettingsUiState* st, bool usingPointer, UINT32 p
         }
         return true;
     }
+    if (st->rowTouchMode == RowTouchMode::Dragging && st->dragUsingPointer == usingPointer && (!usingPointer || st->dragPointerId == pid)) {
+        const int fromRow = st->dragRow;
+        const int dropBefore = st->dragDropBefore;
+        CancelRowDragState(lv, st, true);
+        const bool moved = !canceled && MoveRuleInConfig(st->ctx->config.rules, st->displayedRuleIndices, fromRow, dropBefore);
+        LogLine(L"规则列表结束拖动排序: from=" + std::to_wstring(fromRow) +
+                L", dropBefore=" + std::to_wstring(dropBefore) +
+                L", canceled=" + (canceled ? L"true" : L"false") +
+                L", moved=" + (moved ? L"true" : L"false"));
+        if (moved) {
+            SaveConfig(st->ctx->config);
+            PopulateRulesList(st);
+            const int newRow = (dropBefore > fromRow) ? (dropBefore - 1) : dropBefore;
+            if (newRow >= 0 && newRow < ListView_GetItemCount(lv)) {
+                SelectSingleRuleRow(lv, newRow);
+                ListView_EnsureVisible(lv, newRow, FALSE);
+            }
+            if (st->ctx->onConfigChanged) {
+                st->ctx->onConfigChanged(st->ctx);
+            }
+        }
+        st->lastTapRow = -1;
+        st->lastTapMs = 0;
+        return true;
+    }
+    if (st->rowTouchMode == RowTouchMode::TouchScrolling && st->dragUsingPointer == usingPointer && (!usingPointer || st->dragPointerId == pid)) {
+        CancelRowDragState(lv, st, false);
+        st->lastTapRow = -1;
+        st->lastTapMs = 0;
+        return true;
+    }
+    if (st->rowTouchMode == RowTouchMode::Armed && st->dragUsingPointer == usingPointer && (!usingPointer || st->dragPointerId == pid)) {
+        const int tappedRow = st->dragRow;
+        const POINT downPt = st->dragDownPt;
+        CancelRowDragState(lv, st, false);
+        if (!canceled && tappedRow >= 0 && tappedRow < ListView_GetItemCount(lv)) {
+            SetFocus(lv);
+            const ULONGLONG now = GetTickCount64();
+            const UINT dblMs = std::max<UINT>(GetDoubleClickTime(), 450U);
+            const int dblDist = Dpi(st->dpi, 20);
+            const int ddx = downPt.x - st->lastTapPt.x;
+            const int ddy = downPt.y - st->lastTapPt.y;
+            if (st->lastTapRow == tappedRow && (now - st->lastTapMs) <= dblMs &&
+                (ddx * ddx + ddy * ddy) <= (dblDist * dblDist)) {
+                st->lastTapRow = -1;
+                st->lastTapMs = 0;
+                PostMessageW(GetParent(lv), WM_COMMAND, MAKEWPARAM(IDC_BTN_EDIT, BN_CLICKED), 0);
+            } else {
+                st->lastTapRow = tappedRow;
+                st->lastTapMs = now;
+                st->lastTapPt = downPt;
+            }
+        }
+        return true;
+    }
     return false;
 }
 
@@ -1553,7 +1911,67 @@ LRESULT CALLBACK RulesListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     UNREFERENCED_PARAMETER(uIdSubclass);
     auto* st = reinterpret_cast<SettingsUiState*>(dwRefData);
     switch (msg) {
+    case WM_TIMER: {
+        if (!st) break;
+        if (wParam == kRowDragHoldTimerId) {
+            KillTimer(hwnd, kRowDragHoldTimerId);
+            if (st->rowTouchMode != RowTouchMode::Armed) {
+                return 0;
+            }
+            if (st->dragRow < 0 || st->dragRow >= ListView_GetItemCount(hwnd)) {
+                CancelRowDragState(hwnd, st, true);
+                return 0;
+            }
+            BeginRowDragMode(hwnd, st);
+            return 0;
+        }
+        if (wParam == kRowDragScrollTimerId) {
+            if (st->rowTouchMode != RowTouchMode::Dragging) {
+                KillTimer(hwnd, kRowDragScrollTimerId);
+                return 0;
+            }
+            RECT cliRc = {};
+            GetClientRect(hwnd, &cliRc);
+            const int headerBottom = GetListViewHeaderBottom(hwnd);
+            const int edgeBand = Dpi(st->dpi, 28);
+            const int stepPx = GetListViewRowHeight(hwnd, st->dpi);
+            bool scrolled = false;
+            if (st->dragLastY < headerBottom + edgeBand) {
+                ListView_Scroll(hwnd, 0, -stepPx);
+                scrolled = true;
+            } else if (st->dragLastY > cliRc.bottom - edgeBand) {
+                ListView_Scroll(hwnd, 0, stepPx);
+                scrolled = true;
+            }
+            if (scrolled) {
+                st->dragDropBefore = ComputeDropSlotForY(hwnd, st->dragLastY, ListView_GetItemCount(hwnd));
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        break;
+    }
+    case WM_SETCURSOR:
+        if (st && st->rowTouchMode == RowTouchMode::Dragging) {
+            SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+            return TRUE;
+        }
+        break;
+    case WM_GESTURENOTIFY: {
+        GESTURECONFIG gc = {};
+        gc.dwID = 0;
+        gc.dwWant = 0;
+        gc.dwBlock = GC_ALLGESTURES;
+        SetGestureConfig(hwnd, 0, 1, &gc, sizeof(gc));
+        return 0;
+    }
+    case WM_GESTURE:
+        return 0;
+    case WM_POINTERENTER:
+    case WM_POINTERLEAVE:
+        return 0;
     case WM_POINTERDOWN: {
+        if (st) st->lastPointerMsgMs = GetTickCount64();
         POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
                     static_cast<int>(static_cast<short>(HIWORD(lParam)))};
         ScreenToClient(hwnd, &pt);
@@ -1563,6 +1981,7 @@ LRESULT CALLBACK RulesListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         break;
     }
     case WM_POINTERUPDATE: {
+        if (st) st->lastPointerMsgMs = GetTickCount64();
         POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
                     static_cast<int>(static_cast<short>(HIWORD(lParam)))};
         ScreenToClient(hwnd, &pt);
@@ -1572,21 +1991,54 @@ LRESULT CALLBACK RulesListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         break;
     }
     case WM_POINTERUP:
+        if (st) st->lastPointerMsgMs = GetTickCount64();
         if (HandleRulesListUp(hwnd, st, true, GET_POINTERID_WPARAM(wParam), false)) {
             return 0;
         }
         break;
     case WM_POINTERCAPTURECHANGED:
+        if (st) {
+            st->lastPointerMsgMs = GetTickCount64();
+            if (st->rowTouchMode != RowTouchMode::None) {
+                LogLine(L"规则列表收到 WM_POINTERCAPTURECHANGED: mode=" +
+                        std::to_wstring(static_cast<int>(st->rowTouchMode)));
+            }
+        }
         if (HandleRulesListUp(hwnd, st, true, GET_POINTERID_WPARAM(wParam), true)) {
             return 0;
         }
         break;
-    case WM_LBUTTONDOWN: {
-        if (IsListSynthesizedTouchMouse()) {
-            if (st && (st->swipeSelecting || st->switchDragging)) {
+    case WM_LBUTTONDBLCLK: {
+        if (IsListSynthesizedTouchMouse() && st && (GetTickCount64() - st->lastPointerMsgMs) < 600ULL) {
+            return 0;
+        }
+        POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
+                    static_cast<int>(static_cast<short>(HIWORD(lParam)))};
+        int row = -1;
+        int subItem = 0;
+        UINT flags = 0;
+        size_t ruleIdx = 0;
+        if (st && HitTestRuleRowAndSubItem(hwnd, pt, row, subItem, flags) && TryGetRuleIndexForRow(st, row, ruleIdx)) {
+            if (subItem == 3 || subItem == 4 || pt.x <= Dpi(st->dpi, 36)) {
+                HandleRulesListDown(hwnd, st, pt, false, 0);
                 return 0;
             }
-            break;
+            SelectSingleRuleRow(hwnd, row);
+            st->lastTapRow = -1;
+            st->lastTapMs = 0;
+            PostMessageW(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(IDC_BTN_EDIT, BN_CLICKED), 0);
+            return 0;
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: {
+        if (IsListSynthesizedTouchMouse()) {
+            if (st && (st->swipeSelecting || st->switchDragging ||
+                       st->rowTouchMode != RowTouchMode::None ||
+                       (GetTickCount64() - st->lastPointerMsgMs) < 600ULL)) {
+                return 0;
+            }
+            // No WM_POINTER* arrived recently: fall through and handle via mouse state machine.
         }
         POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
                     static_cast<int>(static_cast<short>(HIWORD(lParam)))};
@@ -1597,10 +2049,12 @@ LRESULT CALLBACK RulesListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
     case WM_MOUSEMOVE: {
         if (IsListSynthesizedTouchMouse()) {
-            if (st && (st->swipeSelecting || st->switchDragging)) {
+            if (st && (st->swipeSelecting || st->switchDragging ||
+                       st->rowTouchMode != RowTouchMode::None ||
+                       (GetTickCount64() - st->lastPointerMsgMs) < 600ULL)) {
                 return 0;
             }
-            break;
+            // No WM_POINTER* arrived recently: fall through and handle via mouse state machine.
         }
         POINT pt = {static_cast<int>(static_cast<short>(LOWORD(lParam))),
                     static_cast<int>(static_cast<short>(HIWORD(lParam)))};
@@ -1611,22 +2065,46 @@ LRESULT CALLBACK RulesListSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
     case WM_LBUTTONUP:
         if (IsListSynthesizedTouchMouse()) {
-            if (st && (st->swipeSelecting || st->switchDragging)) {
+            if (st && (st->swipeSelecting || st->switchDragging ||
+                       st->rowTouchMode != RowTouchMode::None ||
+                       (GetTickCount64() - st->lastPointerMsgMs) < 600ULL)) {
                 return 0;
             }
-            break;
+            // No WM_POINTER* arrived recently: fall through and handle via mouse state machine.
         }
         if (HandleRulesListUp(hwnd, st, false, 0, false)) {
             return 0;
         }
         break;
+    case WM_CAPTURECHANGED:
+        if (st && reinterpret_cast<HWND>(lParam) != hwnd) {
+            if (st->switchDragging && !st->switchUsingPointer) {
+                HandleRulesListUp(hwnd, st, false, 0, true);
+            }
+            if (st->swipeSelecting && !st->swipeUsingPointer) {
+                HandleRulesListUp(hwnd, st, false, 0, true);
+            }
+            if (st->rowTouchMode != RowTouchMode::None && !st->dragUsingPointer) {
+                CancelRowDragState(hwnd, st, true);
+            }
+        }
+        break;
     case WM_CANCELMODE:
         if (st) {
+            if (st->rowTouchMode != RowTouchMode::None) {
+                LogLine(L"规则列表收到 WM_CANCELMODE: mode=" +
+                        std::to_wstring(static_cast<int>(st->rowTouchMode)));
+            }
             HandleRulesListUp(hwnd, st, st->switchUsingPointer, st->switchPointerId, true);
             HandleRulesListUp(hwnd, st, st->swipeUsingPointer, st->swipePointerId, true);
+            CancelRowDragState(hwnd, st, true);
         }
         break;
     case WM_NCDESTROY:
+        if (st) {
+            CancelRowDragState(hwnd, st, false);
+        }
+        RemovePropW(hwnd, L"MicrosoftTabletPenServiceProperty");
         RemoveWindowSubclass(hwnd, RulesListSubclassProc, uIdSubclass);
         break;
     }
@@ -1665,6 +2143,29 @@ void DrawRuleToggleSwitch(HDC hdc, const RECT& cellRc, bool enabled, UINT dpi) {
     const float knobY = y + (trackH - knobD) * 0.5f;
     Gdiplus::SolidBrush knobBr(Gdiplus::Color(255, 255, 255, 255));
     g.FillEllipse(&knobBr, knobX, knobY, knobD, knobD);
+}
+
+void DrawRuleDragHandle(HDC hdc, const RECT& cellRc, bool active, UINT dpi) {
+    const float sc = static_cast<float>(dpi) / 96.0f;
+    const float cellW = static_cast<float>(cellRc.right - cellRc.left);
+    const float cellH = static_cast<float>(cellRc.bottom - cellRc.top);
+    const float barW = std::min(16.0f * sc, std::max(10.0f * sc, cellW - 14.0f * sc));
+    const float cx = static_cast<float>(cellRc.left) + cellW * 0.5f;
+    const float cy = static_cast<float>(cellRc.top) + cellH * 0.5f;
+    const float x0 = cx - barW * 0.5f;
+    const float x1 = cx + barW * 0.5f;
+    const float dy = 4.5f * sc;
+
+    Gdiplus::Graphics g(hdc);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    Gdiplus::Pen pen(active ? Gdiplus::Color(255, 37, 99, 235)
+                            : Gdiplus::Color(255, 148, 163, 184),
+                     std::max(1.8f, 2.0f * sc));
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&pen, x0, cy - dy, x1, cy - dy);
+    g.DrawLine(&pen, x0, cy, x1, cy);
+    g.DrawLine(&pen, x0, cy + dy, x1, cy + dy);
 }
 
 // ---------- Scope Filter Pill Bar ----------
@@ -2017,6 +2518,8 @@ void PopulateRulesList(SettingsUiState* st) {
     RebuildScopeTabs(st);
 
     st->updatingList = true;
+    st->lastTapRow = -1;
+    st->lastTapMs = 0;
     const int prevSel = ListView_GetNextItem(st->lvRules, -1, LVNI_SELECTED);
     ListView_DeleteAllItems(st->lvRules);
     st->displayedRuleIndices.clear();
@@ -2052,6 +2555,8 @@ void PopulateRulesList(SettingsUiState* st) {
 
         // Column 3 renders the interactive toggle switch via custom draw.
         ListView_SetItemText(st->lvRules, row, 3, const_cast<LPWSTR>(L""));
+        // Column 4 renders the instant drag handle (≡) via custom draw.
+        ListView_SetItemText(st->lvRules, row, 4, const_cast<LPWSTR>(L""));
 
         // Left checkbox is used for batch selection (default unchecked).
         ListView_SetCheckState(st->lvRules, row, FALSE);
@@ -2170,7 +2675,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         SetBkMode(hdc, OPAQUE);
         SetBkColor(hdc, RGB(255, 255, 255));
         if (st && ctl == st->lblRulesHint) {
-            SetTextColor(hdc, RGB(100, 116, 139));
+            SetTextColor(hdc, (st->rowTouchMode == RowTouchMode::Dragging) ? RGB(37, 99, 235) : RGB(100, 116, 139));
         } else {
             SetTextColor(hdc, RGB(51, 65, 85));
         }
@@ -2261,15 +2766,25 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             draft.kind = GestureKind::BuiltinShape;
             draft.builtinShape = BuiltinShapeType::ShapeS;
             draft.actionType = ActionType::Hotkey;
-            draft.hotkey.vk = 'Q';
+            draft.hotkey.vk = 0;
             if (st->activeScopeKey != L"__ALL__" && !st->activeScopeKey.empty()) {
                 draft.targetProcess = st->activeScopeKey;
             }
             if (ShowRuleEditorModal(ctx, hwnd, false, -1, draft)) {
                 draft.id = ctx->config.nextRuleId++;
-                ctx->config.rules.push_back(std::move(draft));
+                const uint64_t newId = draft.id;
+                InsertRuleAfterSameChannel(ctx->config.rules, std::move(draft));
                 SaveConfig(ctx->config);
                 PopulateRulesList(st);
+                for (size_t vRow = 0; vRow < st->displayedRuleIndices.size(); ++vRow) {
+                    const size_t idx = st->displayedRuleIndices[vRow];
+                    if (idx < ctx->config.rules.size() && ctx->config.rules[idx].id == newId) {
+                        ListView_SetItemState(st->lvRules, static_cast<int>(vRow),
+                                              LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                        ListView_EnsureVisible(st->lvRules, static_cast<int>(vRow), FALSE);
+                        break;
+                    }
+                }
                 if (ctx->onConfigChanged) ctx->onConfigChanged(ctx);
             }
             return 0;
@@ -2364,13 +2879,17 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             std::wstring err;
             if (rule.actionType == ActionType::Hotkey || rule.actionType == ActionType::CloseWindow ||
                 rule.actionType == ActionType::MinimizeWindow || rule.actionType == ActionType::ToggleMaximize ||
-                IsMouseClickAction(rule.actionType)) {
+                IsMouseClickAction(rule.actionType) || IsMouseScrollAction(rule.actionType)) {
                 if (rule.actionType == ActionType::CloseWindow) {
                     MessageBoxW(hwnd, L"“关闭前台窗口”动作在真实手势触发时会关闭当前活动窗口，这里不做误关演示。", L"提示", MB_OK | MB_ICONINFORMATION);
                     return 0;
                 }
                 if (IsMouseClickAction(rule.actionType)) {
                     MessageBoxW(hwnd, L"鼠标点击动作在真实手势触发时会直接点击手指轻点处的目标，这里不做原地自点击演示。", L"提示", MB_OK | MB_ICONINFORMATION);
+                    return 0;
+                }
+                if (IsMouseScrollAction(rule.actionType)) {
+                    MessageBoxW(hwnd, L"鼠标滚动动作在真实手势触发时会滚动手指起滑处的窗口内容（支持短划与持续滑动），这里不做原地滚动演示。", L"提示", MB_OK | MB_ICONINFORMATION);
                     return 0;
                 }
                 if (ctx->onShowToast) {
@@ -2394,7 +2913,66 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (hdr->idFrom == IDC_LV_RULES && hdr->code == NM_CUSTOMDRAW) {
             auto* cd = reinterpret_cast<NMLVCUSTOMDRAW*>(lParam);
             if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) {
-                return CDRF_NOTIFYITEMDRAW;
+                return CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+            }
+            if (cd->nmcd.dwDrawStage == CDDS_POSTPAINT) {
+                if (st->rowTouchMode == RowTouchMode::Dragging && st->dragDropBefore >= 0) {
+                    const int itemCount = ListView_GetItemCount(st->lvRules);
+                    if (itemCount > 0) {
+                        RECT cliRc = {};
+                        GetClientRect(st->lvRules, &cliRc);
+                        const int headerBottom = GetListViewHeaderBottom(st->lvRules);
+                        const float sc = static_cast<float>(st->dpi) / 96.0f;
+
+                        Gdiplus::Graphics g(cd->nmcd.hdc);
+                        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                        g.SetClip(Gdiplus::RectF(
+                            static_cast<float>(cliRc.left),
+                            static_cast<float>(headerBottom),
+                            static_cast<float>(std::max<int>(0, cliRc.right - cliRc.left)),
+                            static_cast<float>(std::max<int>(0, cliRc.bottom - headerBottom))));
+
+                        if (st->dragRow >= 0 && st->dragRow < itemCount) {
+                            RECT dragRc = {};
+                            if (ListView_GetItemRect(st->lvRules, st->dragRow, &dragRc, LVIR_BOUNDS) &&
+                                dragRc.bottom > headerBottom && dragRc.top < cliRc.bottom) {
+                                const float rx = static_cast<float>(cliRc.left) + 2.0f * sc;
+                                const float rw = std::max(10.0f, static_cast<float>(cliRc.right - cliRc.left) - 4.0f * sc);
+                                const float ry = static_cast<float>(dragRc.top) + 1.0f;
+                                const float rh = std::max(4.0f, static_cast<float>(dragRc.bottom - dragRc.top) - 2.0f);
+                                Gdiplus::SolidBrush hlBr(Gdiplus::Color(48, 37, 99, 235));
+                                g.FillRectangle(&hlBr, rx, ry, rw, rh);
+                                Gdiplus::Pen hlPen(Gdiplus::Color(255, 37, 99, 235), std::max(1.5f, 2.0f * sc));
+                                g.DrawRectangle(&hlPen, rx, ry, rw, rh);
+                            }
+                        }
+
+                        int lineY = -1;
+                        if (st->dragDropBefore < itemCount) {
+                            RECT targetRc = {};
+                            if (ListView_GetItemRect(st->lvRules, st->dragDropBefore, &targetRc, LVIR_BOUNDS)) {
+                                lineY = targetRc.top;
+                            }
+                        } else {
+                            RECT lastRc = {};
+                            if (ListView_GetItemRect(st->lvRules, itemCount - 1, &lastRc, LVIR_BOUNDS)) {
+                                lineY = lastRc.bottom;
+                            }
+                        }
+                        if (lineY >= headerBottom - 2 && lineY <= cliRc.bottom + 2) {
+                            const float yF = static_cast<float>(std::clamp<int>(lineY, headerBottom + 1, std::max<int>(headerBottom + 1, cliRc.bottom - 2)));
+                            const float x0 = static_cast<float>(cliRc.left) + 8.0f * sc;
+                            const float x1 = static_cast<float>(cliRc.right) - 8.0f * sc;
+                            Gdiplus::Pen linePen(Gdiplus::Color(255, 37, 99, 235), std::max(2.5f, 3.0f * sc));
+                            g.DrawLine(&linePen, x0, yF, x1, yF);
+                            const float dotR = std::max(3.5f, 4.5f * sc);
+                            Gdiplus::SolidBrush dotBr(Gdiplus::Color(255, 37, 99, 235));
+                            g.FillEllipse(&dotBr, x0 - dotR, yF - dotR, dotR * 2.0f, dotR * 2.0f);
+                            g.FillEllipse(&dotBr, x1 - dotR, yF - dotR, dotR * 2.0f, dotR * 2.0f);
+                        }
+                    }
+                }
+                return CDRF_DODEFAULT;
             }
             const int row = static_cast<int>(cd->nmcd.dwItemSpec);
             size_t ruleIdx = 0;
@@ -2404,6 +2982,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             const auto& rule = st->ctx->config.rules[ruleIdx];
             if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
                 ApplyChannelRowCustomDraw(cd, rule.triggerChannel);
+                if (st->rowTouchMode == RowTouchMode::Dragging && row == st->dragRow) {
+                    cd->clrTextBk = RGB(219, 234, 254);
+                }
                 if (!rule.enabled) {
                     cd->clrText = RGB(148, 163, 184);
                 }
@@ -2411,10 +2992,13 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
             }
             if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
                 ApplyChannelRowCustomDraw(cd, rule.triggerChannel);
+                if (st->rowTouchMode == RowTouchMode::Dragging && row == st->dragRow) {
+                    cd->clrTextBk = RGB(219, 234, 254);
+                }
                 if (!rule.enabled) {
                     cd->clrText = RGB(148, 163, 184);
                 }
-                if (cd->iSubItem == 3) {
+                if (cd->iSubItem == 3 || cd->iSubItem == 4) {
                     return CDRF_NOTIFYPOSTPAINT | CDRF_NEWFONT;
                 }
                 return CDRF_NEWFONT;
@@ -2424,6 +3008,12 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
                     RECT subRc = {};
                     if (ListView_GetSubItemRect(st->lvRules, row, 3, LVIR_BOUNDS, &subRc)) {
                         DrawRuleToggleSwitch(cd->nmcd.hdc, subRc, rule.enabled, st->dpi);
+                    }
+                } else if (cd->iSubItem == 4) {
+                    RECT subRc = {};
+                    if (ListView_GetSubItemRect(st->lvRules, row, 4, LVIR_BOUNDS, &subRc)) {
+                        const bool active = (st->rowTouchMode == RowTouchMode::Dragging && row == st->dragRow);
+                        DrawRuleDragHandle(cd->nmcd.hdc, subRc, active, st->dpi);
                     }
                 }
                 return CDRF_DODEFAULT;
@@ -2456,8 +3046,8 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         }
         if (hdr->idFrom == IDC_LV_RULES && hdr->code == NM_DBLCLK) {
             const auto* ia = reinterpret_cast<const NMITEMACTIVATE*>(lParam);
-            if (ia->iSubItem == 3 || ia->ptAction.x <= Dpi(st->dpi, 36)) {
-                return 0; // Ignore double-clicks on toggle switch or selection checkbox strip.
+            if (ia->iSubItem == 3 || ia->iSubItem == 4 || ia->ptAction.x <= Dpi(st->dpi, 36)) {
+                return 0; // Ignore double-clicks on toggle switch, drag handle, or checkbox strip.
             }
             PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(IDC_BTN_EDIT, BN_CLICKED), 0);
             return 0;
@@ -2505,7 +3095,15 @@ void OpenSettingsWindow(AppContext* ctx) {
         wc.cbSize = sizeof(wc);
         wc.lpfnWndProc = SettingsWndProc;
         wc.hInstance = ctx->hInstance;
-        wc.hIcon = CreateAppTrayIcon(true);
+        wc.hIcon = reinterpret_cast<HICON>(LoadImageW(
+            ctx->hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+        wc.hIconSm = reinterpret_cast<HICON>(LoadImageW(
+            ctx->hInstance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+        if (!wc.hIcon) {
+            wc.hIcon = CreateAppTrayIcon(true);
+        }
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = nullptr;
         wc.lpszClassName = kSettingsClass;
@@ -2600,7 +3198,7 @@ void OpenSettingsWindow(AppContext* ctx) {
     st->scopeTabsHwnd = CreateWindowExW(0, kScopeTabsClass, L"", WS_CHILD | WS_VISIBLE,
                                         0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_SCOPE_TABS), ctx->hInstance, nullptr);
     st->lblRulesHint = CreateWindowExW(0, L"STATIC",
-                                       L"提示：左侧复选框支持上下滑动批量勾选（点表头全选）；右侧开关支持点按或左右滑动启停",
+                                       kDefaultRulesHint,
                                        WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
                                        0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_LBL_RULES_HINT), ctx->hInstance, nullptr);
 
@@ -2608,6 +3206,7 @@ void OpenSettingsWindow(AppContext* ctx) {
                                   WS_CHILD | WS_VISIBLE | WS_BORDER | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                                   0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_LV_RULES), ctx->hInstance, nullptr);
     ListView_SetExtendedListViewStyle(st->lvRules, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER);
+    ConfigureListViewTouchInput(st->lvRules);
     st->rowHeightImgList = ImageList_Create(1, S(36), ILC_COLOR32, 1, 1);
     if (st->rowHeightImgList) {
         ListView_SetImageList(st->lvRules, st->rowHeightImgList, LVSIL_SMALL);
@@ -2627,6 +3226,8 @@ void OpenSettingsWindow(AppContext* ctx) {
     col.fmt = LVCFMT_CENTER;
     col.pszText = const_cast<LPWSTR>(L"启用");
     ListView_InsertColumn(st->lvRules, 3, &col);
+    col.pszText = const_cast<LPWSTR>(L"排序");
+    ListView_InsertColumn(st->lvRules, 4, &col);
 
     st->btnAdd = CreateWindowExW(0, L"BUTTON", L"+ 新建规则", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
                                  0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(IDC_BTN_ADD), ctx->hInstance, nullptr);
@@ -2667,9 +3268,23 @@ void RefreshSettingsControls(AppContext* ctx) {
 }
 
 void RefreshDiagnosticCanvas(AppContext* ctx) {
-    if (g_settingsState && g_settingsState->diagCanvas && ctx && ctx->settingsHwnd && IsWindowVisible(ctx->settingsHwnd)) {
-        InvalidateRect(g_settingsState->diagCanvas, nullptr, FALSE);
+    if (!g_settingsState || !g_settingsState->diagCanvas || !ctx ||
+        !ctx->settingsHwnd || !IsWindowVisible(ctx->settingsHwnd)) {
+        return;
     }
+    if (g_settingsState->rowTouchMode != RowTouchMode::None ||
+        g_settingsState->swipeSelecting ||
+        g_settingsState->switchDragging) {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    const bool textChanged = (ctx->lastDiagnosticText != g_settingsState->lastDiagRenderedText);
+    if (!textChanged && (now - g_settingsState->lastDiagRepaintMs) < 40ULL) {
+        return;
+    }
+    g_settingsState->lastDiagRepaintMs = now;
+    g_settingsState->lastDiagRenderedText = ctx->lastDiagnosticText;
+    InvalidateRect(g_settingsState->diagCanvas, nullptr, FALSE);
 }
 
 void NotifyEditorRawStroke(AppContext* ctx,

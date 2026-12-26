@@ -97,6 +97,12 @@ const std::vector<QuickHotkeyPreset>& GetQuickHotkeyPresets() {
         {L"选区 下 (Shift + ↓)", {false, false, true, false, VK_DOWN}},
         {L"选区 左 (Shift + ←)", {false, false, true, false, VK_LEFT}},
         {L"选区 右 (Shift + →)", {false, false, true, false, VK_RIGHT}},
+        {L"仅 Ctrl", {true, false, false, false, 0}},
+        {L"仅 Alt", {false, true, false, false, 0}},
+        {L"仅 Shift", {false, false, true, false, 0}},
+        {L"仅 Win (开始菜单)", {false, false, false, true, 0}},
+        {L"切换输入法 (Ctrl + Shift)", {true, false, true, false, 0}},
+        {L"切换输入法 (Alt + Shift)", {false, true, true, false, 0}},
     };
     return kPresets;
 }
@@ -185,6 +191,62 @@ bool HasSameGestureAndScope(const AppConfig& cfg, const GestureRule& candidate) 
     return false;
 }
 
+size_t InsertRuleAfterSameChannel(std::vector<GestureRule>& rules, GestureRule rule) {
+    size_t insertPos = rules.size();
+    for (size_t i = rules.size(); i > 0; --i) {
+        if (rules[i - 1].triggerChannel == rule.triggerChannel) {
+            insertPos = i;
+            break;
+        }
+    }
+    rules.insert(rules.begin() + static_cast<ptrdiff_t>(insertPos), std::move(rule));
+    return insertPos;
+}
+
+bool MoveRuleInConfig(std::vector<GestureRule>& rules,
+                      const std::vector<size_t>& displayedIndices,
+                      int fromVisibleRow,
+                      int dropBeforeVisibleRow) {
+    const int visCount = static_cast<int>(displayedIndices.size());
+    if (visCount < 2 || fromVisibleRow < 0 || fromVisibleRow >= visCount ||
+        dropBeforeVisibleRow < 0 || dropBeforeVisibleRow > visCount) {
+        return false;
+    }
+    if (dropBeforeVisibleRow == fromVisibleRow || dropBeforeVisibleRow == fromVisibleRow + 1) {
+        return false;
+    }
+    const size_t srcIdx = displayedIndices[static_cast<size_t>(fromVisibleRow)];
+    if (srcIdx >= rules.size()) {
+        return false;
+    }
+
+    size_t insertPos = 0;
+    if (dropBeforeVisibleRow < visCount) {
+        size_t targetIdx = displayedIndices[static_cast<size_t>(dropBeforeVisibleRow)];
+        if (targetIdx >= rules.size()) {
+            return false;
+        }
+        if (srcIdx < targetIdx) {
+            --targetIdx;
+        }
+        insertPos = targetIdx;
+    } else {
+        const size_t lastIdx = displayedIndices.back();
+        if (lastIdx >= rules.size()) {
+            return false;
+        }
+        // Moving forward past last visible item: erasing srcIdx shifts lastIdx to lastIdx - 1,
+        // so inserting at lastIdx places the item immediately after it.
+        insertPos = (srcIdx < lastIdx) ? lastIdx : (lastIdx + 1);
+    }
+
+    GestureRule moved = std::move(rules[srcIdx]);
+    rules.erase(rules.begin() + static_cast<ptrdiff_t>(srcIdx));
+    insertPos = std::min(insertPos, rules.size());
+    rules.insert(rules.begin() + static_cast<ptrdiff_t>(insertPos), std::move(moved));
+    return true;
+}
+
 size_t AddSelectedPresets(AppConfig& cfg,
                           const std::vector<size_t>& indices,
                           size_t& outSkipped,
@@ -208,7 +270,7 @@ size_t AddSelectedPresets(AppConfig& cfg,
                 cfg.rules.end());
         }
         r.id = cfg.nextRuleId++;
-        cfg.rules.push_back(std::move(r));
+        InsertRuleAfterSameChannel(cfg.rules, std::move(r));
         ++added;
     }
     return added;

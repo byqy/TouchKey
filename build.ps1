@@ -33,11 +33,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host '=== [2/5] Building TouchKey.exe ==='
+$resFile = Join-Path $BuildDir 'app.res'
+$rcPath = Join-Path $Root 'src\app.rc'
+$rcCmd = "rc.exe /nologo /fo`"$resFile`" `"$rcPath`""
+Invoke-VsCmd $rcCmd
+
 $distExe = Join-Path $DistDir 'TouchKey.exe'
 $appCmd = "cl.exe /nologo /O2 /MT /std:c++20 /W4 /WX /EHsc /utf-8 /DNOMINMAX /DUNICODE /D_UNICODE /Fo`"$BuildDir\\`" /Fe`"$distExe`" " +
           "`"$Root\src\main.cpp`" `"$Root\src\gesture_recognizer.cpp`" `"$Root\src\hid_touch.cpp`" " +
           "`"$Root\src\config.cpp`" `"$Root\src\autostart.cpp`" `"$Root\src\action_executor.cpp`" " +
           "`"$Root\src\presets.cpp`" `"$Root\src\cheatsheet_overlay.cpp`" `"$Root\src\trigger_bar.cpp`" `"$Root\src\tray_and_toast.cpp`" `"$Root\src\settings_window.cpp`" " +
+          "`"$resFile`" " +
           "/link /SUBSYSTEM:WINDOWS /MANIFEST:NO user32.lib gdi32.lib gdiplus.lib shell32.lib comctl32.lib ole32.lib oleaut32.lib advapi32.lib hid.lib comdlg32.lib dwmapi.lib"
 Invoke-VsCmd $appCmd
 

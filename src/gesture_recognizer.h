@@ -88,10 +88,14 @@ enum class ActionType {
     MouseLeftClick = 8,
     MouseLeftDoubleClick = 9,
     MouseRightClick = 10,
-    MouseRightDoubleClick = 11
+    MouseRightDoubleClick = 11,
+    MouseScrollDown = 12,
+    MouseScrollUp = 13,
+    MouseScrollRight = 14,
+    MouseScrollLeft = 15
 };
 
-constexpr int kActionTypeCount = 12;
+constexpr int kActionTypeCount = 16;
 
 struct GestureRule {
     uint64_t id = 0;
@@ -227,6 +231,7 @@ struct ContinuousDirectionMasks {
 
 bool IsArrowDirectionRule(const GestureRule& rule);
 bool IsSingleAxisRepeatDirectionRule(const GestureRule& rule);
+bool IsMouseScrollDirectionRule(const GestureRule& rule);
 bool IsContinuousDirectionRule(const GestureRule& rule);
 ContinuousDirectionMasks CollectContinuousDirectionMasks(const std::vector<GestureRule>& rules,
                                                          TriggerChannel channel,

@@ -60,7 +60,17 @@ void SetCheatSheetToggleHandler(CheatSheetToggleFn fn);
 using MouseClickFinishFn = void(*)();
 void SetMouseClickFinishHandler(MouseClickFinishFn fn);
 
+struct MouseScrollSpec {
+    bool valid = false;
+    bool horizontal = false;
+    int delta = 0; // signed multiples of WHEEL_DELTA (120)
+};
+
 bool IsMouseClickAction(ActionType actionType);
+bool IsMouseScrollAction(ActionType actionType);
+MouseScrollSpec GetMouseScrollSpec(ActionType actionType, int notches = 1);
+bool ExecuteMouseScrollImmediate(ActionType actionType, int notches, HWND foregroundHwnd,
+                                 std::wstring& outError, const POINT* targetScreenPt = nullptr);
 bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstring& outError);
 bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError,
                    const POINT* clickScreenPt = nullptr);
