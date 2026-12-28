@@ -1,4 +1,5 @@
 #include "../src/action_executor.h"
+#include "../src/autostart.h"
 #include "../src/cheatsheet_overlay.h"
 #include "../src/config.h"
 #include "../src/gesture_recognizer.h"
@@ -462,10 +463,10 @@ void TestCommonPresetsAndDefaults() {
     Check(addedMix == 1 && skipped == 1 && cfg.rules.size() == 19,
           "AddSelectedPresets adds new preset and skips duplicate");
 
-    // Verify redesigned 39-rule catalog breakdown and zero duplicate names.
+    // Verify redesigned 46-rule catalog breakdown (Green 17 / Yellow 12 / Red 10 / Mouse 7) and zero duplicate names.
     const auto& catalog = GetCommonPresetCatalog();
     size_t replaceIdx = catalog.size();
-    int greenCount = 0, yellowCount = 0, redCount = 0, directCount = 0;
+    int greenCount = 0, yellowCount = 0, redCount = 0, mouseCount = 0, directCount = 0;
     bool zeroNameDup = true;
     for (size_t i = 0; i < catalog.size(); ++i) {
         const std::wstring cat = catalog[i].category;
@@ -477,6 +478,8 @@ void TestCommonPresetsAndDefaults() {
             if (catalog[i].rule.builtinShape == BuiltinShapeType::ChevronRight) {
                 replaceIdx = i;
             }
+        } else if (cat == L"鼠标 · 点击与自然滚动") {
+            ++mouseCount;
         }
         for (size_t j = i + 1; j < catalog.size(); ++j) {
             if (catalog[i].rule.name == catalog[j].rule.name) {
@@ -493,13 +496,19 @@ void TestCommonPresetsAndDefaults() {
             else ++quickArrows;
         }
     }
-    Check(catalog.size() == 39 && greenCount == 17 && yellowCount == 12 && redCount == 10 &&
-          directCount == 0 && zeroNameDup &&
+    AppConfig fullCatCfg;
+    std::vector<size_t> allCatIdx(catalog.size());
+    for (size_t i = 0; i < catalog.size(); ++i) allCatIdx[i] = i;
+    size_t catSkipped = 0;
+    const size_t catAdded = AddSelectedPresets(fullCatCfg, allCatIdx, catSkipped);
+    Check(catalog.size() == 46 && greenCount == 17 && yellowCount == 12 && redCount == 10 &&
+          mouseCount == 7 && directCount == 0 && zeroNameDup &&
+          catAdded == 46 && catSkipped == 0 &&
           quickArrows == 4 && quickShiftArrows == 4,
-          "Redesigned 39-rule catalog breakdown (17/12/10, 0 direct) and quick arrows verified",
+          "46-rule catalog breakdown (17/12/10/7 mouse, 0 conflict) and quick arrows verified",
           "cat=" + std::to_string(catalog.size()) + " g=" + std::to_string(greenCount) +
           " y=" + std::to_string(yellowCount) + " r=" + std::to_string(redCount) +
-          " d=" + std::to_string(directCount));
+          " m=" + std::to_string(mouseCount) + " added=" + std::to_string(catAdded));
 
     // Verify replaceConflicts=true overwrites a conflicting user rule in-place (Red ChevronRight).
     if (replaceIdx < catalog.size()) {
@@ -1912,6 +1921,157 @@ void TestModifierOnlyHotkeys() {
           "Config JSON round-trip preserves modifier-only Ctrl hotkey (vk=0)");
 }
 
+void TestJsonParserHardening() {
+    AppConfig cfg;
+    std::wstring err;
+
+    // 1. Deep nesting attack (>64 levels) must fail cleanly without stack overflow.
+    std::string deep = "{\"extra\":";
+    for (int i = 0; i < 80; ++i) deep += "[";
+    deep += "0";
+    for (int i = 0; i < 80; ++i) deep += "]";
+    deep += "}";
+    Check(!DeserializeConfigJson(deep, cfg, err), "Deeply nested JSON rejected cleanly");
+
+    // 2. Non-finite numbers (NaN, Infinity), hex literals, leading +, trailing garbage.
+    Check(!DeserializeConfigJson("{\"minScore\":NaN}", cfg, err), "JSON NaN rejected");
+    Check(!DeserializeConfigJson("{\"minScore\":Infinity}", cfg, err), "JSON Infinity rejected");
+    Check(!DeserializeConfigJson("{\"minScore\":0x10}", cfg, err), "JSON hex number rejected");
+    Check(!DeserializeConfigJson("{\"minScore\":+0.72}", cfg, err), "JSON leading + rejected");
+    Check(!DeserializeConfigJson("{\"enabled\":true} trailing", cfg, err), "JSON trailing garbage rejected");
+    Check(!DeserializeConfigJson("{\"rules\":[{\"name\":\"bad\nctrl\"}]}", cfg, err), "JSON unescaped control char rejected");
+    Check(!DeserializeConfigJson("{\"rules\":[{\"name\":\"\\uDC00\"}]}", cfg, err), "JSON lone low surrogate rejected");
+
+    // 3. Large 64-bit rule ID (>2^53) round-trips without precision loss.
+    AppConfig big;
+    big.nextRuleId = 9007199254740999ULL;
+    GestureRule r;
+    r.id = 9007199254740995ULL;
+    r.name = L"BigID";
+    big.triggerBarScale = 1.25f;
+    big.triggerBarIdleAlpha = 96;
+    big.triggerBarAutoShowHint = true;
+    big.allowElevatedRunCommand = true;
+    big.uiThemeMode = 2;
+    big.rules.push_back(r);
+    AppConfig bigOut;
+    const bool bigOk = DeserializeConfigJson(SerializeConfigJson(big), bigOut, err);
+    Check(bigOk && bigOut.rules.size() == 1 &&
+          bigOut.rules[0].id == 9007199254740995ULL &&
+          bigOut.nextRuleId == 9007199254740999ULL &&
+          std::fabs(bigOut.triggerBarScale - 1.25f) < 0.002f &&
+          bigOut.triggerBarIdleAlpha == 96 &&
+          bigOut.triggerBarAutoShowHint &&
+          bigOut.allowElevatedRunCommand &&
+          bigOut.uiThemeMode == 2,
+          "JSON preserves 64-bit IDs and all v1.2 config fields");
+
+    // 4. Out-of-range values clamp cleanly.
+    AppConfig clamped;
+    const bool clampOk = DeserializeConfigJson(
+        "{\"triggerBarScale\":9.0,\"triggerBarIdleAlpha\":5,\"uiThemeMode\":99}", clamped, err);
+    Check(clampOk &&
+          std::fabs(clamped.triggerBarScale - 1.40f) < 0.001f &&
+          clamped.triggerBarIdleAlpha == 60 &&
+          clamped.uiThemeMode == 2,
+          "JSON clamps out-of-range bar scale, alpha, and theme mode");
+}
+
+void TestHidEdgeCases() {
+    // 1. Hybrid multi-slot descriptor (5 slots): pkt1 has 2 active + 3 zero empty slots for ContactCount=3.
+    HidFrameAssembler assembler;
+    TouchFrame frame;
+    const bool p1 = assembler.ProcessReport(
+        3,
+        {{1, true, 0.2f, 0.3f}, {2, true, 0.4f, 0.5f},
+         {0, false, 0.0f, 0.0f}, {0, false, 0.0f, 0.0f}, {0, false, 0.0f, 0.0f}},
+        100, 1.5f, frame);
+    Check(!p1, "HID hybrid 5-slot packet 1 (2 active + 3 empty) does NOT emit prematurely");
+    const bool p2 = assembler.ProcessReport(
+        0,
+        {{3, true, 0.6f, 0.7f},
+         {0, false, 0.0f, 0.0f}, {0, false, 0.0f, 0.0f}, {0, false, 0.0f, 0.0f}, {0, false, 0.0f, 0.0f}},
+        101, 1.5f, frame);
+    Check(p2 && frame.contacts.size() == 3, "HID hybrid 5-slot packet 2 emits all 3 contacts");
+
+    // 2. 32-bit signed axis normalization handles negative values accurately.
+    const float mid = HidTouchParser::NormalizeAxisValueForTest(0u, -100, 100, 32, true);
+    const float lo = HidTouchParser::NormalizeAxisValueForTest(static_cast<ULONG>(-100), -100, 100, 32, true);
+    const float hi = HidTouchParser::NormalizeAxisValueForTest(100u, -100, 100, 32, true);
+    Check(std::fabs(lo - 0.0f) < 0.001f && std::fabs(mid - 0.5f) < 0.001f && std::fabs(hi - 1.0f) < 0.001f,
+          "HID 32-bit signed axis normalization maps [-100,0,100] -> [0,0.5,1]");
+}
+
+void TestAutostartPathMatching() {
+    Check(DoesAutostartValueMatchExe(L"\"C:\\Apps\\TouchKey\\TouchKey.exe\" --minimized",
+                                     L"c:\\apps\\touchkey\\touchkey.exe"),
+          "Autostart matches quoted path with args case-insensitively");
+    Check(DoesAutostartValueMatchExe(L"C:\\Apps\\TouchKey.exe --minimized",
+                                     L"C:\\Apps\\TouchKey.exe"),
+          "Autostart matches unquoted path with args");
+    Check(!DoesAutostartValueMatchExe(L"\"C:\\OldDir\\TouchKey.exe\" --minimized",
+                                      L"C:\\NewDir\\TouchKey.exe"),
+          "Autostart detects moved exe path mismatch");
+    Check(!DoesAutostartValueMatchExe(L"\"C:\\BrokenQuote\\TouchKey.exe",
+                                      L"C:\\BrokenQuote\\TouchKey.exe"),
+          "Autostart rejects malformed unclosed quote");
+}
+
+void TestRuleConflictAndTapEdgeCases() {
+    // 1. FindConflictingRuleIndex honors enabled flag and excludeIndex.
+    AppConfig cfg;
+    GestureRule r1;
+    r1.id = 1;
+    r1.name = L"R1";
+    r1.enabled = true;
+    r1.triggerChannel = TriggerChannel::Green;
+    r1.fingerCount = 1;
+    r1.kind = GestureKind::Direction;
+    r1.direction = DirectionType::DownLeft;
+    cfg.rules.push_back(r1);
+
+    GestureRule r2 = r1;
+    r2.id = 2;
+    r2.name = L"R2";
+    Check(FindConflictingRuleIndex(cfg, r2, -1) == 0, "FindConflictingRuleIndex detects conflict");
+    Check(FindConflictingRuleIndex(cfg, r2, 0) == -1, "FindConflictingRuleIndex ignores excluded index");
+    cfg.rules[0].enabled = false;
+    Check(FindConflictingRuleIndex(cfg, r2, -1) == -1, "FindConflictingRuleIndex ignores disabled rules");
+
+    // 2. TapDisambiguator flushes far-apart 2nd tap instead of merging into DoubleTap.
+    TapDisambiguator dis;
+    CompletedStroke t1;
+    t1.triggerChannel = TriggerChannel::Yellow;
+    t1.fingerCount = 1;
+    t1.isTap = true;
+    t1.tapCount = 1;
+    t1.points = {{0.20f, 0.20f}};
+
+    CompletedStroke t2 = t1;
+    t2.points = {{0.80f, 0.80f}};
+
+    const auto out1 = dis.SubmitTap(t1, 1000, true);
+    const auto out2 = dis.SubmitTap(t2, 1100, true);
+    CompletedStroke flushed;
+    const bool hasFlushed = dis.FlushPending(flushed);
+    Check(out1.empty() && out2.size() == 1 && out2[0].tapCount == 1 &&
+          hasFlushed && flushed.tapCount == 1,
+          "TapDisambiguator splits far-apart taps instead of merging into DoubleTap");
+}
+
+void TestActionExecutorSerialQueueAndGuards() {
+    InitActionExecutor();
+    ShutdownActionExecutor();
+    // Double shutdown must be idempotent and safe.
+    ShutdownActionExecutor();
+    Check(IsShellWindowClassName(L"Progman") &&
+          IsShellWindowClassName(L"WorkerW") &&
+          IsShellWindowClassName(L"Shell_TrayWnd") &&
+          IsShellWindowClassName(L"Shell_SecondaryTrayWnd") &&
+          !IsShellWindowClassName(L"Notepad"),
+          "ActionExecutor lifecycle is idempotent and shell window guard classifies accurately");
+}
+
 int main() {
     TestBuiltinShapesWithJitterAndTilt();
     TestFalsePositiveRejection();
@@ -1935,6 +2095,11 @@ int main() {
     TestMouseScrollActionsAndContinuousScroll();
     TestRuleChannelInsertionAndReorder();
     TestModifierOnlyHotkeys();
+    TestJsonParserHardening();
+    TestHidEdgeCases();
+    TestAutostartPathMatching();
+    TestRuleConflictAndTapEdgeCases();
+    TestActionExecutorSerialQueueAndGuards();
 
     std::cout << "\nSummary: " << g_passed << " passed, " << g_failed << " failed.\n";
     return (g_failed == 0) ? 0 : 1;

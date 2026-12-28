@@ -40,6 +40,7 @@ enum class NativeShortcutKind {
 
 NativeShortcutKind ClassifyNativeShortcut(const HotkeySpec& hk, bool isElevated = false);
 bool IsWindowProcessElevated(HWND hwnd);
+bool IsShellWindowClassName(const std::wstring& className);
 
 struct VirtualTouchpadWindowInfo {
     std::wstring topClass;
@@ -60,6 +61,12 @@ void SetCheatSheetToggleHandler(CheatSheetToggleFn fn);
 using MouseClickFinishFn = void(*)();
 void SetMouseClickFinishHandler(MouseClickFinishFn fn);
 
+using ActionAsyncErrorFn = void(*)(const std::wstring& errorText);
+void SetActionAsyncErrorHandler(ActionAsyncErrorFn fn);
+
+void InitActionExecutor();
+void ShutdownActionExecutor();
+
 struct MouseScrollSpec {
     bool valid = false;
     bool horizontal = false;
@@ -73,6 +80,6 @@ bool ExecuteMouseScrollImmediate(ActionType actionType, int notches, HWND foregr
                                  std::wstring& outError, const POINT* targetScreenPt = nullptr);
 bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstring& outError);
 bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError,
-                   const POINT* clickScreenPt = nullptr);
+                   const POINT* clickScreenPt = nullptr, bool allowElevatedRunCommand = false);
 
 } // namespace touchkey

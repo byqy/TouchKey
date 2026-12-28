@@ -22,6 +22,7 @@ const std::vector<QuickHotkeyPreset>& GetQuickHotkeyPresets();
 const std::vector<PresetRuleTemplate>& GetCommonPresetCatalog();
 
 bool HasSameGestureAndScope(const AppConfig& cfg, const GestureRule& candidate);
+int FindConflictingRuleIndex(const AppConfig& cfg, const GestureRule& candidate, int excludeIndex = -1);
 size_t InsertRuleAfterSameChannel(std::vector<GestureRule>& rules, GestureRule rule);
 bool MoveRuleInConfig(std::vector<GestureRule>& rules,
                       const std::vector<size_t>& displayedIndices,

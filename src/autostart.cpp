@@ -1,5 +1,7 @@
 #include "autostart.h"
 #include "config.h"
+#include "str_util.h"
+#include "win_raii.h"
 
 #include <shellapi.h>
 #include <string>
@@ -13,6 +15,36 @@ constexpr wchar_t kRunValueName[] = L"TouchKey";
 
 } // namespace
 
+bool DoesAutostartValueMatchExe(const std::wstring& regValue, const std::wstring& exePath) {
+    if (regValue.empty() || exePath.empty()) {
+        return false;
+    }
+
+    size_t start = 0;
+    while (start < regValue.size() && (regValue[start] == L' ' || regValue[start] == L'\t')) {
+        ++start;
+    }
+    if (start >= regValue.size()) {
+        return false;
+    }
+
+    std::wstring parsedExe;
+    if (regValue[start] == L'"') {
+        const size_t closeQuote = regValue.find(L'"', start + 1);
+        if (closeQuote == std::wstring::npos) {
+            return false;
+        }
+        parsedExe = regValue.substr(start + 1, closeQuote - start - 1);
+    } else {
+        const size_t spacePos = regValue.find_first_of(L" \t", start);
+        parsedExe = (spacePos == std::wstring::npos)
+            ? regValue.substr(start)
+            : regValue.substr(start, spacePos - start);
+    }
+
+    return ToLowerTrim(parsedExe) == ToLowerTrim(exePath);
+}
+
 bool IsAutostartEnabled() {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
@@ -20,9 +52,24 @@ bool IsAutostartEnabled() {
     }
     DWORD type = 0;
     DWORD size = 0;
-    const LONG rc = RegQueryValueExW(hKey, kRunValueName, nullptr, &type, nullptr, &size);
+    LONG rc = RegQueryValueExW(hKey, kRunValueName, nullptr, &type, nullptr, &size);
+    if (rc != ERROR_SUCCESS || type != REG_SZ || size <= sizeof(wchar_t)) {
+        RegCloseKey(hKey);
+        return false;
+    }
+
+    std::wstring buf(size / sizeof(wchar_t) + 1, L'\0');
+    rc = RegQueryValueExW(hKey, kRunValueName, nullptr, &type,
+                          reinterpret_cast<BYTE*>(buf.data()), &size);
     RegCloseKey(hKey);
-    return (rc == ERROR_SUCCESS && type == REG_SZ && size > sizeof(wchar_t));
+    if (rc != ERROR_SUCCESS || type != REG_SZ) {
+        return false;
+    }
+    const size_t nul = buf.find(L'\0');
+    if (nul != std::wstring::npos) {
+        buf.resize(nul);
+    }
+    return DoesAutostartValueMatchExe(buf, GetExeFullPath());
 }
 
 bool SetAutostartEnabled(bool enabled) {
@@ -50,14 +97,14 @@ bool SetAutostartEnabled(bool enabled) {
 }
 
 bool IsProcessElevated() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    HANDLE rawToken = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &rawToken)) {
         return false;
     }
+    ScopedHandle token(rawToken);
     TOKEN_ELEVATION elev = {};
     DWORD retLen = 0;
-    const BOOL ok = GetTokenInformation(token, TokenElevation, &elev, sizeof(elev), &retLen);
-    CloseHandle(token);
+    const BOOL ok = GetTokenInformation(token.Get(), TokenElevation, &elev, sizeof(elev), &retLen);
     return ok && elev.TokenIsElevated != 0;
 }
 

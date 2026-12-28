@@ -1,4 +1,5 @@
 #include "hid_touch.h"
+#include "ui_draw.h"
 
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -42,18 +43,21 @@ bool HidFrameAssembler::ProcessReport(uint32_t reportedContactCount,
     }
 
     if (reportedContactCount > 0) {
-        // First packet of a new logical HID frame.
-        if (expectingMore_ && !pendingContacts_.empty() && timestampMs >= lastEmitMs_ &&
-            (timestampMs - lastEmitMs_) <= kHybridStaleResetMs) {
-            // Previous hybrid frame was short; start fresh so we don't mix frames.
-            pendingContacts_.clear();
-        } else {
-            pendingContacts_.clear();
-        }
+        // First packet of a new logical HID frame; always start fresh so partial frames never mix.
+        pendingContacts_.clear();
         expectedCount_ = reportedContactCount;
         receivedSlotCount_ = 0;
         expectingMore_ = true;
-    } else if (!expectingMore_) {
+    } else if (expectingMore_ && timestampMs >= lastEmitMs_ &&
+               (timestampMs - lastEmitMs_) > kHybridStaleResetMs) {
+        // Stale continuation timeout: reset and treat this packet as self-contained.
+        pendingContacts_.clear();
+        expectingMore_ = false;
+        expectedCount_ = 0;
+        receivedSlotCount_ = 0;
+    }
+
+    if (!expectingMore_) {
         // No pending hybrid frame and no contact count header:
         // treat as a self-contained report (some drivers omit ContactCount).
         pendingContacts_.clear();
@@ -75,12 +79,13 @@ bool HidFrameAssembler::ProcessReport(uint32_t reportedContactCount,
     }
 
     // Add contacts from this packet (deduplicating by ContactId).
-    receivedSlotCount_ += static_cast<uint32_t>(slots.size());
-    uint32_t receivedInThisPacket = 0;
+    uint32_t meaningfulInPacket = 0;
     for (const auto& s : slots) {
-        // Track how many slot reports carry an active contact or a valid tip-up update.
+        const bool isMeaningful = s.tipDown || s.id != 0 || s.normX != 0.0f || s.normY != 0.0f;
+        if (isMeaningful) {
+            ++meaningfulInPacket;
+        }
         if (s.tipDown) {
-            ++receivedInThisPacket;
             TouchContact c;
             c.id = s.id;
             c.x = std::clamp(s.normX, 0.0f, 1.0f) * aspectRatio;
@@ -93,20 +98,17 @@ bool HidFrameAssembler::ProcessReport(uint32_t reportedContactCount,
             } else {
                 pendingContacts_.push_back(c);
             }
-        } else if (reportedContactCount > 0 && slots.size() < expectedCount_) {
-            // Hybrid packet with tip-up slot counts toward expected slot count only when active id is known.
-            // Ignore empty unused slots in parallel reports.
         }
     }
+    receivedSlotCount_ += meaningfulInPacket;
 
-    // For hybrid streams: emit once we collected expectedCount_ active contacts,
-    // or if this single packet carried all slots (parallel report where some fingers just lifted).
-    const bool isFullParallelPacket = (slots.size() >= expectedCount_ && reportedContactCount > 0);
+    // Emit when we collected all expected active contacts, accounted for all meaningful slots in hybrid streams,
+    // or received a full all-empty parallel packet.
     const bool reachedExpected = (pendingContacts_.size() >= expectedCount_);
     const bool reachedSlotTotal = (receivedSlotCount_ >= expectedCount_);
-    const bool packetHadZeroTipsAndNoMore = (reportedContactCount > 0 && receivedInThisPacket == 0 && isFullParallelPacket);
+    const bool allEmptyParallel = (reportedContactCount > 0 && meaningfulInPacket == 0 && slots.size() >= expectedCount_);
 
-    if (reachedExpected || reachedSlotTotal || isFullParallelPacket || packetHadZeroTipsAndNoMore) {
+    if (reachedExpected || reachedSlotTotal || allEmptyParallel) {
         outFrame.timestampMs = timestampMs;
         outFrame.aspectRatio = aspectRatio;
         outFrame.contacts = std::move(pendingContacts_);
@@ -126,7 +128,7 @@ bool HidTouchParser::Register(HWND messageHwnd) {
     RAWINPUTDEVICE rid = {};
     rid.usUsagePage = kUsagePageDigitizer;
     rid.usUsage = kUsageTouchScreen;
-    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.dwFlags = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY;
     rid.hwndTarget = messageHwnd;
 
     if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
@@ -137,6 +139,16 @@ bool HidTouchParser::Register(HWND messageHwnd) {
     return true;
 }
 
+void HidTouchParser::HandleDeviceChange(WPARAM wParam, LPARAM lParam) {
+    if (wParam == GIDC_REMOVAL) {
+        HANDLE hDev = reinterpret_cast<HANDLE>(lParam);
+        auto it = layouts_.find(hDev);
+        if (it != layouts_.end()) {
+            layouts_.erase(it);
+        }
+    }
+}
+
 void HidTouchParser::ResetAssemblers() {
     for (auto& kv : layouts_) {
         kv.second.assembler.Reset();
@@ -144,12 +156,24 @@ void HidTouchParser::ResetAssemblers() {
 }
 
 float HidTouchParser::CurrentScreenAspectRatio() {
-    const int w = GetSystemMetrics(SM_CXSCREEN);
-    const int h = GetSystemMetrics(SM_CYSCREEN);
+    const RECT mon = GetTouchMonitorRect();
+    const int w = mon.right - mon.left;
+    const int h = mon.bottom - mon.top;
     if (w > 0 && h > 0) {
         return static_cast<float>(w) / static_cast<float>(h);
     }
     return 16.0f / 9.0f;
+}
+
+float HidTouchParser::NormalizeAxisValueForTest(ULONG rawValue, int32_t logicalMin, int32_t logicalMax,
+                                                uint16_t bitSize, bool isSigned) {
+    AxisRange axis;
+    axis.valid = true;
+    axis.logicalMin = logicalMin;
+    axis.logicalMax = logicalMax;
+    axis.bitSize = bitSize;
+    axis.isSigned = isSigned;
+    return NormalizeAxisValue(rawValue, axis);
 }
 
 float HidTouchParser::NormalizeAxisValue(ULONG rawValue, const AxisRange& axis) {
@@ -160,14 +184,18 @@ float HidTouchParser::NormalizeAxisValue(ULONG rawValue, const AxisRange& axis) 
     double maxV = static_cast<double>(axis.logicalMax);
     double val = 0.0;
 
-    if (axis.isSigned && axis.bitSize > 0 && axis.bitSize < 32) {
-        const ULONG signBit = 1UL << (axis.bitSize - 1);
-        const ULONG mask = (1UL << axis.bitSize) - 1UL;
-        const ULONG masked = rawValue & mask;
-        const int32_t signedVal = (masked & signBit)
-            ? static_cast<int32_t>(masked | (~mask))
-            : static_cast<int32_t>(masked);
-        val = static_cast<double>(signedVal);
+    if (axis.isSigned && axis.bitSize > 0 && axis.bitSize <= 32) {
+        if (axis.bitSize == 32) {
+            val = static_cast<double>(static_cast<int32_t>(rawValue));
+        } else {
+            const ULONG signBit = 1UL << (axis.bitSize - 1);
+            const ULONG mask = (1UL << axis.bitSize) - 1UL;
+            const ULONG masked = rawValue & mask;
+            const int32_t signedVal = (masked & signBit)
+                ? static_cast<int32_t>(masked | (~mask))
+                : static_cast<int32_t>(masked);
+            val = static_cast<double>(signedVal);
+        }
     } else {
         val = static_cast<double>(rawValue);
     }
@@ -305,6 +333,8 @@ HidTouchParser::DeviceTouchLayout* HidTouchParser::GetOrBuildLayout(HANDLE devic
 
     if (!layout.slots.empty()) {
         layout.valid = true;
+        const ULONG maxUsages = HidP_MaxUsageListLength(HidP_Input, kUsagePageDigitizer, preparsed);
+        layout.maxUsageLen = std::max<ULONG>(16, maxUsages);
         detectedTouchDevice_ = true;
         std::wostringstream oss;
         oss << L"已识别触屏 (" << layout.slots.size() << L" 个槽位"
@@ -374,18 +404,22 @@ bool HidTouchParser::HandleRawInput(LPARAM lParam, uint64_t timestampMs, std::ve
             }
         }
 
-        std::vector<RawContactSlot> parsedSlots;
-        parsedSlots.reserve(layout->slots.size());
+        parsedSlots_.clear();
+        if (parsedSlots_.capacity() < layout->slots.size()) {
+            parsedSlots_.reserve(layout->slots.size());
+        }
+        if (usageScratch_.size() < layout->maxUsageLen) {
+            usageScratch_.resize(layout->maxUsageLen);
+        }
 
         for (size_t si = 0; si < layout->slots.size(); ++si) {
             const auto& slotLayout = layout->slots[si];
-            USAGE usages[8] = {};
-            ULONG usageLen = 8;
+            ULONG usageLen = layout->maxUsageLen;
             bool tipDown = false;
             if (HidP_GetUsages(HidP_Input, kUsagePageDigitizer, slotLayout.linkCollection,
-                               usages, &usageLen, preparsed, reportPtr, reportSize) == HIDP_STATUS_SUCCESS) {
+                               usageScratch_.data(), &usageLen, preparsed, reportPtr, reportSize) == HIDP_STATUS_SUCCESS) {
                 for (ULONG ui = 0; ui < usageLen; ++ui) {
-                    if (usages[ui] == kUsageTipSwitch) {
+                    if (usageScratch_[ui] == kUsageTipSwitch) {
                         tipDown = true;
                         break;
                     }
@@ -420,11 +454,11 @@ bool HidTouchParser::HandleRawInput(LPARAM lParam, uint64_t timestampMs, std::ve
             slot.tipDown = tipDown;
             slot.normX = NormalizeAxisValue(rawX, slotLayout.x);
             slot.normY = NormalizeAxisValue(rawY, slotLayout.y);
-            parsedSlots.push_back(slot);
+            parsedSlots_.push_back(slot);
         }
 
         TouchFrame frame;
-        if (layout->assembler.ProcessReport(contactCount, parsedSlots, timestampMs, aspect, frame)) {
+        if (layout->assembler.ProcessReport(contactCount, parsedSlots_, timestampMs, aspect, frame)) {
             outFrames.push_back(std::move(frame));
         }
     }

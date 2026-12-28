@@ -1,9 +1,9 @@
 #include "gesture_recognizer.h"
+#include "str_util.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cwctype>
 #include <limits>
 #include <sstream>
 
@@ -99,31 +99,34 @@ std::vector<Point2D> ResamplePoints(const std::vector<Point2D>& input, int n) {
     }
 
     const float interval = totalLen / static_cast<float>(n - 1);
-    std::vector<Point2D> src = input;
     std::vector<Point2D> out;
     out.reserve(static_cast<size_t>(n));
-    out.push_back(src.front());
+    out.push_back(input.front());
 
+    Point2D prev = input.front();
+    size_t i = 1;
     float accum = 0.0f;
-    for (size_t i = 1; i < src.size(); ++i) {
-        const float d = Distance(src[i - 1], src[i]);
+    while (i < input.size() && static_cast<int>(out.size()) < n) {
+        const Point2D cur = input[i];
+        const float d = Distance(prev, cur);
         if (d <= 1e-7f) {
+            prev = cur;
+            ++i;
             continue;
         }
         if ((accum + d) >= interval) {
             const float t = (interval - accum) / d;
             Point2D q{
-                src[i - 1].x + t * (src[i].x - src[i - 1].x),
-                src[i - 1].y + t * (src[i].y - src[i - 1].y)
+                prev.x + t * (cur.x - prev.x),
+                prev.y + t * (cur.y - prev.y)
             };
             out.push_back(q);
-            src.insert(src.begin() + static_cast<ptrdiff_t>(i), q);
+            prev = q;
             accum = 0.0f;
-            if (static_cast<int>(out.size()) >= n) {
-                break;
-            }
         } else {
             accum += d;
+            prev = cur;
+            ++i;
         }
     }
 
@@ -171,8 +174,11 @@ float TangentDirectionSimilarityRotated(const std::vector<Point2D>& a,
         bool valid = false;
     };
 
-    std::vector<UnitTan> tanA(segCount);
-    std::vector<UnitTan> tanB(segCount);
+    if (segCount > kResampleCount) {
+        return 0.0f;
+    }
+    std::array<UnitTan, kResampleCount> tanA{};
+    std::array<UnitTan, kResampleCount> tanB{};
     for (size_t i = 0; i < segCount; ++i) {
         const size_t step = (i + 2 < a.size()) ? 2 : 1;
         const float ax = a[i + step].x - a[i].x;
@@ -227,14 +233,6 @@ float TangentDirectionSimilarityRotated(const std::vector<Point2D>& a,
         return 0.0f;
     }
     return std::clamp(static_cast<float>(sumDot / static_cast<double>(validSegs)), 0.0f, 1.0f);
-}
-
-std::wstring ToLowerAscii(const std::wstring& s) {
-    std::wstring out = s;
-    for (auto& ch : out) {
-        ch = static_cast<wchar_t>(std::towlower(ch));
-    }
-    return out;
 }
 
 std::wstring FormatScore(float score) {
@@ -1025,7 +1023,8 @@ bool MultiTouchStrokeTracker::OnTimeout(uint64_t nowMs, CompletedStroke& outComp
 RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
                                           const std::wstring& foregroundExeLower,
                                           const std::vector<GestureRule>& rules,
-                                          float minScore) {
+                                          float minScore,
+                                          bool computeDiagnosticHint) {
     const int fingerCount = stroke.fingerCount;
     const std::vector<Point2D>& points = stroke.points;
 
@@ -1153,7 +1152,19 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
                 }
             } else if (rule.kind == GestureKind::CustomShape) {
                 if (!candidateNorm.empty() && rule.customPoints.size() >= 2) {
-                    const std::vector<Point2D> tpl = NormalizeTemplate(rule.customPoints);
+                    bool alreadyNorm = false;
+                    if (rule.customPoints.size() == static_cast<size_t>(kResampleCount)) {
+                        const Point2D c = ComputeCentroid(rule.customPoints);
+                        float mnX = 0.0f, mxX = 0.0f, mnY = 0.0f, mxY = 0.0f;
+                        ComputeBoundingBox(rule.customPoints, mnX, mxX, mnY, mxY);
+                        const float maxDim = std::max(mxX - mnX, mxY - mnY);
+                        alreadyNorm = (std::fabs(c.x) < 0.02f && std::fabs(c.y) < 0.02f &&
+                                       std::fabs(maxDim - 1.0f) < 0.05f);
+                    }
+                    std::vector<Point2D> ownedTpl;
+                    const std::vector<Point2D>& tpl = alreadyNorm
+                        ? rule.customPoints
+                        : (ownedTpl = NormalizeTemplate(rule.customPoints));
                     if (tpl.size() == candidateNorm.size()) {
                         const bool tplIs2D = ComputeAspectRatio(tpl) >= kTemplate2DAspectThreshold;
                         if (!tplIs2D || straightness < kHighStraightness) {
@@ -1200,6 +1211,11 @@ RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
         return result;
     }
 
+    if (!computeDiagnosticHint) {
+        result.detectedLabel = chPrefix + std::to_wstring(fingerCount) + L"指 - 未匹配规则";
+        return result;
+    }
+
     float bestShapeScore = 0.0f;
     BuiltinShapeType bestShape = BuiltinShapeType::ShapeS;
     bool bestReversed = false;
@@ -1243,12 +1259,13 @@ RecognitionResult EvaluateGesture(int fingerCount,
                                   const std::vector<Point2D>& stroke,
                                   const std::wstring& foregroundExeLower,
                                   const std::vector<GestureRule>& rules,
-                                  float minScore) {
+                                  float minScore,
+                                  bool computeDiagnosticHint) {
     CompletedStroke cs;
     cs.fingerCount = fingerCount;
     cs.points = stroke;
     cs.screenAspect = 1.0f;
-    return EvaluateCompletedStroke(cs, foregroundExeLower, rules, minScore);
+    return EvaluateCompletedStroke(cs, foregroundExeLower, rules, minScore, computeDiagnosticHint);
 }
 
 namespace {

@@ -1,5 +1,7 @@
 #include "cheatsheet_overlay.h"
 #include "action_executor.h"
+#include "str_util.h"
+#include "ui_draw.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -9,7 +11,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cwctype>
 #include <string>
 #include <vector>
 
@@ -21,27 +22,6 @@ constexpr wchar_t kCheatSheetClass[] = L"TouchKey_CheatSheet_Overlay";
 
 HWND g_overlayHwnd = nullptr;
 bool g_overlayVisible = false;
-
-std::wstring ToLowerAscii(const std::wstring& s) {
-    std::wstring out = s;
-    for (auto& ch : out) {
-        ch = static_cast<wchar_t>(std::towlower(ch));
-    }
-    return out;
-}
-
-Gdiplus::GraphicsPath* CreateRoundedRect(float x, float y, float w, float h, float r) {
-    auto* path = new Gdiplus::GraphicsPath();
-    if (r * 2.0f > w) r = w * 0.5f;
-    if (r * 2.0f > h) r = h * 0.5f;
-    const float d = r * 2.0f;
-    path->AddArc(x, y, d, d, 180.0f, 90.0f);
-    path->AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-    path->AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-    path->AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-    path->CloseFigure();
-    return path;
-}
 
 LRESULT CALLBACK CheatSheetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_NCHITTEST) {
@@ -89,7 +69,7 @@ std::vector<CheatSheetEntry> CollectActiveCheatSheetEntries(
             }
         }
 
-        // Full cheat-sheet only displays non-color-channel (direct-touch / edge) rules.
+        // Full cheat-sheet only displays non-color-channel (direct-touch) rules.
         if (r.triggerChannel != TriggerChannel::None) {
             continue;
         }
@@ -186,10 +166,11 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
     const std::vector<CheatSheetEntry> entries =
         CollectActiveCheatSheetEntries(config, foregroundExeLower, toggleHint);
 
-    const UINT dpi = GetDpiForSystem();
+    const RECT monRc = GetTouchMonitorRect();
+    const int screenW = std::max<int>(640, monRc.right - monRc.left);
+    const int screenH = std::max<int>(480, monRc.bottom - monRc.top);
+    const UINT dpi = GetDpiForMonitorRect(monRc);
     const float sc = static_cast<float>(dpi) / 96.0f;
-    const int screenW = std::max(640, GetSystemMetrics(SM_CXSCREEN));
-    const int screenH = std::max(480, GetSystemMetrics(SM_CYSCREEN));
 
     const bool twoCol = (entries.size() > 8);
     const float padX = 26.0f * sc;
@@ -215,46 +196,26 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
     const int height = std::min(static_cast<int>(std::ceil(headerH + static_cast<float>(rows) * rowH + extraOverflowH + footerH + 14.0f * sc)),
                                 static_cast<int>(screenH * 0.88f));
 
-    BITMAPV5HEADER bi = {};
-    bi.bV5Size = sizeof(BITMAPV5HEADER);
-    bi.bV5Width = width;
-    bi.bV5Height = -height;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    HDC screenDc = GetDC(nullptr);
-    HDC memDc = CreateCompatibleDC(screenDc);
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(screenDc, reinterpret_cast<BITMAPINFO*>(&bi),
-                                   DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!dib || !bits) {
-        if (dib) DeleteObject(dib);
-        DeleteDC(memDc);
-        ReleaseDC(nullptr, screenDc);
+    LayeredSurface surface(width, height);
+    if (!surface.Valid()) {
         return;
     }
 
-    HGDIOBJ oldBmp = SelectObject(memDc, dib);
     {
-        Gdiplus::Bitmap bmp(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+        Gdiplus::Bitmap bmp(width, height, width * 4, PixelFormat32bppPARGB, surface.Bits());
         Gdiplus::Graphics g(&bmp);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
         // Main frosted-glass card
-        Gdiplus::GraphicsPath* card = CreateRoundedRect(1.5f, 1.5f, static_cast<float>(width) - 3.0f,
-                                                        static_cast<float>(height) - 3.0f, 16.0f * sc);
+        Gdiplus::GraphicsPath card;
+        AddRoundedRectPath(card, 1.5f, 1.5f, static_cast<float>(width) - 3.0f,
+                           static_cast<float>(height) - 3.0f, 16.0f * sc);
         Gdiplus::SolidBrush bgBrush(Gdiplus::Color(135, 16, 20, 30));
-        g.FillPath(&bgBrush, card);
+        g.FillPath(&bgBrush, &card);
         Gdiplus::Pen borderPen(Gdiplus::Color(145, 96, 165, 250), 1.5f * sc);
-        g.DrawPath(&borderPen, card);
-        delete card;
+        g.DrawPath(&borderPen, &card);
 
         Gdiplus::FontFamily ff(L"Microsoft YaHei UI");
         Gdiplus::Font titleFont(&ff, 16.5f * sc, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
@@ -287,10 +248,10 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                      Gdiplus::RectF(padX, 0.0f, 185.0f * sc, headerH), &leftSf, &titleBrush);
 
         const std::wstring fgLabel = foregroundExeLower.empty() ? L"全局" : (L"当前: " + foregroundExeLower);
-        Gdiplus::GraphicsPath* fgPill = CreateRoundedRect(padX + 178.0f * sc, 16.0f * sc, 150.0f * sc, 26.0f * sc, 13.0f * sc);
+        Gdiplus::GraphicsPath fgPill;
+        AddRoundedRectPath(fgPill, padX + 178.0f * sc, 16.0f * sc, 150.0f * sc, 26.0f * sc, 13.0f * sc);
         Gdiplus::SolidBrush fgPillBg(Gdiplus::Color(60, 148, 163, 184));
-        g.FillPath(&fgPillBg, fgPill);
-        delete fgPill;
+        g.FillPath(&fgPillBg, &fgPill);
         Gdiplus::SolidBrush fgBrush(Gdiplus::Color(255, 203, 213, 225));
         g.DrawString(fgLabel.c_str(), -1, &tagFont,
                      Gdiplus::RectF(padX + 186.0f * sc, 16.0f * sc, 134.0f * sc, 26.0f * sc), &centerSf, &fgBrush);
@@ -337,18 +298,18 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                 const float ry = bodyTop + static_cast<float>(row) * rowH;
 
                 if (row % 2 == 1) {
-                    Gdiplus::GraphicsPath* bg = CreateRoundedRect(rx - 4.0f * sc, ry + 2.0f * sc,
-                                                                  actualColW + 8.0f * sc, rowH - 4.0f * sc, 6.0f * sc);
-                    g.FillPath(&rowAltBg, bg);
-                    delete bg;
+                    Gdiplus::GraphicsPath bg;
+                    AddRoundedRectPath(bg, rx - 4.0f * sc, ry + 2.0f * sc,
+                                       actualColW + 8.0f * sc, rowH - 4.0f * sc, 6.0f * sc);
+                    g.FillPath(&rowAltBg, &bg);
                 }
 
-                // Gesture pill badge (left-aligned inside pill so finger counts align vertically)
+                // Gesture pill badge
                 const float py = ry + (rowH - pillH) * 0.5f;
-                Gdiplus::GraphicsPath* pill = CreateRoundedRect(rx, py, pillW, pillH, 8.0f * sc);
-                g.FillPath(&pillFill, pill);
-                g.DrawPath(&pillBorder, pill);
-                delete pill;
+                Gdiplus::GraphicsPath pill;
+                AddRoundedRectPath(pill, rx, py, pillW, pillH, 8.0f * sc);
+                g.FillPath(&pillFill, &pill);
+                g.DrawPath(&pillBorder, &pill);
 
                 g.DrawString(e.gestureText.c_str(), -1, &gestureFont,
                              Gdiplus::RectF(rx + 10.0f * sc, py, pillW - 14.0f * sc, pillH),
@@ -360,9 +321,9 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                     const float bh = 20.0f * sc;
                     const float bx = rightLimit - bw;
                     const float by = ry + (rowH - bh) * 0.5f;
-                    Gdiplus::GraphicsPath* badge = CreateRoundedRect(bx, by, bw, bh, 6.0f * sc);
-                    g.FillPath(&appBadgeFill, badge);
-                    delete badge;
+                    Gdiplus::GraphicsPath badge;
+                    AddRoundedRectPath(badge, bx, by, bw, bh, 6.0f * sc);
+                    g.FillPath(&appBadgeFill, &badge);
                     g.DrawString(L"专属", -1, &footFont,
                                  Gdiplus::RectF(bx, by, bw, bh), &centerSf, &appBadgeText);
                     rightLimit = bx - 6.0f * sc;
@@ -408,22 +369,10 @@ void RenderCheatSheetOverlay(const AppConfig& config, const std::wstring& foregr
                      &centerSf, &footBrush);
     }
 
-    POINT dstPos = {(screenW - width) / 2, (screenH - height) / 2};
-    POINT srcPos = {0, 0};
-    SIZE wndSize = {width, height};
-    BLENDFUNCTION bf = {};
-    bf.BlendOp = AC_SRC_OVER;
-    bf.SourceConstantAlpha = 235;
-    bf.AlphaFormat = AC_SRC_ALPHA;
-
-    UpdateLayeredWindow(g_overlayHwnd, screenDc, &dstPos, &wndSize, memDc, &srcPos, 0, &bf, ULW_ALPHA);
+    const POINT dstPos = {monRc.left + (screenW - width) / 2, monRc.top + (screenH - height) / 2};
+    surface.Commit(g_overlayHwnd, dstPos, 235);
     ShowWindow(g_overlayHwnd, SW_SHOWNOACTIVATE);
     g_overlayVisible = true;
-
-    SelectObject(memDc, oldBmp);
-    DeleteObject(dib);
-    DeleteDC(memDc);
-    ReleaseDC(nullptr, screenDc);
 }
 
 void ToggleCheatSheetOverlay(const AppConfig& config, const std::wstring& foregroundExeLower) {

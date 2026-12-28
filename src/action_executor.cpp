@@ -1,16 +1,22 @@
 #include "action_executor.h"
 #include "autostart.h"
 #include "config.h"
+#include "str_util.h"
+#include "win_raii.h"
 
 #include <dwmapi.h>
+#include <exdisp.h>
 #include <objbase.h>
+#include <servprov.h>
 #include <shellapi.h>
 #include <shldisp.h>
+#include <shlobj.h>
 #include <uiautomation.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cwctype>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -21,8 +27,109 @@ namespace {
 
 CheatSheetToggleFn g_cheatSheetToggleFn = nullptr;
 MouseClickFinishFn g_mouseClickFinishFn = nullptr;
+ActionAsyncErrorFn g_actionAsyncErrorFn = nullptr;
 std::mutex g_desktopStateMutex;
 std::vector<HWND> g_desktopSavedWindows;
+
+struct QueuedInputTask {
+    enum class Kind {
+        Hotkey,
+        MouseClick,
+        MouseScroll
+    };
+    Kind kind = Kind::Hotkey;
+    HotkeySpec hk{};
+    POINT pt{};
+    bool rightButton = false;
+    bool doubleClick = false;
+    MouseScrollSpec scrollSpec{};
+};
+
+std::mutex g_workerMutex;
+std::condition_variable g_workerCv;
+std::deque<QueuedInputTask> g_workerQueue;
+std::thread g_workerThread;
+bool g_workerRunning = false;
+bool g_workerStopping = false;
+
+void SendHotkeyWorker(HotkeySpec hk);
+void SendMouseClickWorker(POINT targetPt, bool rightButton, bool doubleClick);
+void SendMouseScrollWorker(POINT targetPt, MouseScrollSpec spec);
+
+void ReportAsyncError(const std::wstring& msg) {
+    LogLine(msg);
+    if (g_actionAsyncErrorFn) {
+        g_actionAsyncErrorFn(msg);
+    }
+}
+
+void InputWorkerLoop() {
+    while (true) {
+        QueuedInputTask task;
+        {
+            std::unique_lock<std::mutex> lock(g_workerMutex);
+            g_workerCv.wait(lock, []() { return g_workerStopping || !g_workerQueue.empty(); });
+            if (g_workerStopping && g_workerQueue.empty()) {
+                return;
+            }
+            if (g_workerStopping) {
+                // Drain click-through restores without firing delayed input during shutdown.
+                while (!g_workerQueue.empty()) {
+                    const auto t = g_workerQueue.front();
+                    g_workerQueue.pop_front();
+                    if ((t.kind == QueuedInputTask::Kind::MouseClick ||
+                         t.kind == QueuedInputTask::Kind::MouseScroll) &&
+                        g_mouseClickFinishFn) {
+                        g_mouseClickFinishFn();
+                    }
+                }
+                return;
+            }
+            task = g_workerQueue.front();
+            g_workerQueue.pop_front();
+        }
+
+        switch (task.kind) {
+        case QueuedInputTask::Kind::Hotkey:
+            SendHotkeyWorker(task.hk);
+            break;
+        case QueuedInputTask::Kind::MouseClick:
+            SendMouseClickWorker(task.pt, task.rightButton, task.doubleClick);
+            break;
+        case QueuedInputTask::Kind::MouseScroll:
+            SendMouseScrollWorker(task.pt, task.scrollSpec);
+            break;
+        }
+    }
+}
+
+void EnqueueInputTask(const QueuedInputTask& task) {
+    {
+        std::lock_guard<std::mutex> lock(g_workerMutex);
+        if (!g_workerRunning) {
+            g_workerStopping = false;
+            g_workerRunning = true;
+            g_workerThread = std::thread(InputWorkerLoop);
+        }
+        g_workerQueue.push_back(task);
+    }
+    g_workerCv.notify_one();
+}
+
+void ScreenPointToAbsMouse(POINT targetPt, LONG& outAbsX, LONG& outAbsY) {
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    outAbsX = std::clamp<LONG>(
+        static_cast<LONG>(std::llround((static_cast<double>(targetPt.x - vx) * 65535.0) /
+                                       static_cast<double>(std::max(1, vw - 1)))),
+        0, 65535);
+    outAbsY = std::clamp<LONG>(
+        static_cast<LONG>(std::llround((static_cast<double>(targetPt.y - vy) * 65535.0) /
+                                       static_cast<double>(std::max(1, vh - 1)))),
+        0, 65535);
+}
 
 // ITipInvocation COM interface for reliably toggling Windows 10/11 Touch Keyboard.
 const CLSID kClsidUiHostNoLaunch = {
@@ -36,12 +143,23 @@ struct ITipInvocation : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE Toggle(HWND hwnd) = 0;
 };
 
-std::wstring ToLowerCopy(const std::wstring& s) {
-    std::wstring out = s;
-    for (auto& ch : out) {
-        ch = static_cast<wchar_t>(std::towlower(ch));
+std::wstring GetExeLowerFromPid(DWORD pid) {
+    if (pid == 0) {
+        return {};
     }
-    return out;
+    ScopedHandle hProc(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    if (!hProc.Valid()) {
+        return {};
+    }
+    wchar_t pathBuf[1024] = {};
+    DWORD size = static_cast<DWORD>(std::size(pathBuf));
+    std::wstring result;
+    if (QueryFullProcessImageNameW(hProc.Get(), 0, pathBuf, &size) && size > 0) {
+        std::wstring full(pathBuf, size);
+        const size_t slash = full.find_last_of(L"\\/");
+        result = ToLowerAscii((slash == std::wstring::npos) ? full : full.substr(slash + 1));
+    }
+    return result;
 }
 
 bool IsExtendedKey(uint16_t vk) {
@@ -85,10 +203,7 @@ bool IsShellWindowClass(HWND hwnd) {
     if (GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls))) <= 0) {
         return false;
     }
-    return wcscmp(cls, L"Progman") == 0 ||
-           wcscmp(cls, L"WorkerW") == 0 ||
-           wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+    return IsShellWindowClassName(cls);
 }
 
 bool IsSwitchableAppWindow(HWND hwnd) {
@@ -341,9 +456,9 @@ void SendHotkeyWorker(HotkeySpec hk) {
     }
 
     if (!ok) {
-        LogLine(L"SendInput 未能完整发送按键 (err=" + std::to_wstring(lastErr) +
-                L"，可能目标窗口具有更高权限，请尝试以管理员身份运行 TouchKey): " +
-                FormatHotkeyText(hk));
+        ReportAsyncError(L"SendInput 未能完整发送按键 (err=" + std::to_wstring(lastErr) +
+                         L"，可能目标窗口具有更高权限，请尝试以管理员身份运行 TouchKey): " +
+                         FormatHotkeyText(hk));
     }
 }
 
@@ -351,19 +466,9 @@ void SendMouseClickWorker(POINT targetPt, bool rightButton, bool doubleClick) {
     // Allow overlay WS_EX_TRANSPARENT hit-test update and pointer-up teardown to settle.
     Sleep(14);
 
-    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-    const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-
-    const LONG absX = std::clamp<LONG>(
-        static_cast<LONG>(std::llround((static_cast<double>(targetPt.x - vx) * 65535.0) /
-                                       static_cast<double>(std::max(1, vw - 1)))),
-        0, 65535);
-    const LONG absY = std::clamp<LONG>(
-        static_cast<LONG>(std::llround((static_cast<double>(targetPt.y - vy) * 65535.0) /
-                                       static_cast<double>(std::max(1, vh - 1)))),
-        0, 65535);
+    LONG absX = 0;
+    LONG absY = 0;
+    ScreenPointToAbsMouse(targetPt, absX, absY);
 
     auto sendMove = [&]() {
         SetCursorPos(targetPt.x, targetPt.y);
@@ -407,7 +512,7 @@ void SendMouseClickWorker(POINT targetPt, bool rightButton, bool doubleClick) {
     }
 
     if (!ok) {
-        LogLine(L"SendInput 未能完整发送鼠标点击 (err=" + std::to_wstring(GetLastError()) + L")");
+        ReportAsyncError(L"SendInput 未能完整发送鼠标点击 (err=" + std::to_wstring(GetLastError()) + L")");
     }
 
     // Keep tint click-through briefly so target window finishes dispatching the synthetic click.
@@ -423,18 +528,9 @@ bool SendMouseScrollInput(const MouseScrollSpec& spec, const POINT* targetPt) {
     }
 
     if (targetPt) {
-        const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        const int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-        const int vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        const LONG absX = std::clamp<LONG>(
-            static_cast<LONG>(std::llround((static_cast<double>(targetPt->x - vx) * 65535.0) /
-                                           static_cast<double>(std::max(1, vw - 1)))),
-            0, 65535);
-        const LONG absY = std::clamp<LONG>(
-            static_cast<LONG>(std::llround((static_cast<double>(targetPt->y - vy) * 65535.0) /
-                                           static_cast<double>(std::max(1, vh - 1)))),
-            0, 65535);
+        LONG absX = 0;
+        LONG absY = 0;
+        ScreenPointToAbsMouse(*targetPt, absX, absY);
         SetCursorPos(targetPt->x, targetPt->y);
         INPUT moveInp = {};
         moveInp.type = INPUT_MOUSE;
@@ -454,7 +550,7 @@ bool SendMouseScrollInput(const MouseScrollSpec& spec, const POINT* targetPt) {
 void SendMouseScrollWorker(POINT targetPt, MouseScrollSpec spec) {
     Sleep(14);
     if (!SendMouseScrollInput(spec, &targetPt)) {
-        LogLine(L"SendInput 未能发送鼠标滚轮事件 (err=" + std::to_wstring(GetLastError()) + L")");
+        ReportAsyncError(L"SendInput 未能发送鼠标滚轮事件 (err=" + std::to_wstring(GetLastError()) + L")");
     }
     Sleep(35);
     if (g_mouseClickFinishFn) {
@@ -462,30 +558,136 @@ void SendMouseScrollWorker(POINT targetPt, MouseScrollSpec spec) {
     }
 }
 
+bool LaunchUnelevatedViaShell(const std::wstring& path, const std::wstring& args, std::wstring& outError) {
+    ScopedComInit com(COINIT_APARTMENTTHREADED);
+    if (!com.Succeeded() && com.Result() != RPC_E_CHANGED_MODE) {
+        outError = L"初始化 COM 失败，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IShellWindows> shellWindows;
+    HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                  IID_PPV_ARGS(shellWindows.Put()));
+    if (FAILED(hr) || !shellWindows) {
+        outError = L"无法连接桌面 Shell 执行降权启动（可在设置“更多”中开启管理员运行）";
+        return false;
+    }
+
+    VARIANT vEmpty;
+    VariantInit(&vEmpty);
+    LONG hwndDesktop = 0;
+    ComPtr<IDispatch> dispDesktop;
+    hr = shellWindows->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &hwndDesktop,
+                                    SWFO_NEEDDISPATCH, dispDesktop.Put());
+    if (FAILED(hr) || !dispDesktop) {
+        outError = L"未找到桌面 Explorer 窗口，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IServiceProvider> serviceProvider;
+    hr = dispDesktop->QueryInterface(IID_PPV_ARGS(serviceProvider.Put()));
+    if (FAILED(hr) || !serviceProvider) {
+        outError = L"获取 Shell 服务失败，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IShellBrowser> shellBrowser;
+    hr = serviceProvider->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(shellBrowser.Put()));
+    if (FAILED(hr) || !shellBrowser) {
+        outError = L"获取 Shell 浏览器失败，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IShellView> shellView;
+    hr = shellBrowser->QueryActiveShellView(shellView.Put());
+    if (FAILED(hr) || !shellView) {
+        outError = L"获取桌面视图失败，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IDispatch> dispView;
+    hr = shellView->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(dispView.Put()));
+    if (FAILED(hr) || !dispView) {
+        outError = L"获取桌面背景对象失败，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IShellFolderViewDual> folderView;
+    hr = dispView->QueryInterface(IID_PPV_ARGS(folderView.Put()));
+    if (FAILED(hr) || !folderView) {
+        outError = L"获取桌面文件夹视图失败，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IDispatch> dispApp;
+    hr = folderView->get_Application(dispApp.Put());
+    if (FAILED(hr) || !dispApp) {
+        outError = L"获取 Shell 应用对象失败，无法降权启动程序";
+        return false;
+    }
+
+    ComPtr<IShellDispatch2> shellDispatch;
+    hr = dispApp->QueryInterface(IID_PPV_ARGS(shellDispatch.Put()));
+    if (FAILED(hr) || !shellDispatch) {
+        outError = L"获取 IShellDispatch2 失败，无法降权启动程序";
+        return false;
+    }
+
+    BSTR bstrFile = SysAllocString(path.c_str());
+    VARIANT vArgs;
+    VariantInit(&vArgs);
+    if (!args.empty()) {
+        vArgs.vt = VT_BSTR;
+        vArgs.bstrVal = SysAllocString(args.c_str());
+    }
+    VARIANT vDir;
+    VariantInit(&vDir);
+    VARIANT vOp;
+    VariantInit(&vOp);
+    vOp.vt = VT_BSTR;
+    vOp.bstrVal = SysAllocString(L"open");
+    VARIANT vShow;
+    VariantInit(&vShow);
+    vShow.vt = VT_I4;
+    vShow.lVal = SW_SHOWNORMAL;
+
+    hr = bstrFile ? shellDispatch->ShellExecute(bstrFile, vArgs, vDir, vOp, vShow) : E_OUTOFMEMORY;
+
+    if (bstrFile) SysFreeString(bstrFile);
+    VariantClear(&vArgs);
+    VariantClear(&vDir);
+    VariantClear(&vOp);
+    VariantClear(&vShow);
+
+    if (FAILED(hr)) {
+        outError = L"降权启动程序失败，HRESULT=" + std::to_wstring(static_cast<long>(hr));
+        return false;
+    }
+    return true;
+}
+
 bool ToggleTouchKeyboardImpl(std::wstring& outError) {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    const bool needUninit = SUCCEEDED(hr);
-
-    ITipInvocation* tip = nullptr;
-    hr = CoCreateInstance(kClsidUiHostNoLaunch, nullptr, CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER,
-                          kIidITipInvocation, reinterpret_cast<void**>(&tip));
-    if (SUCCEEDED(hr) && tip) {
-        hr = tip->Toggle(GetDesktopWindow());
-        tip->Release();
-        if (needUninit) {
-            CoUninitialize();
-        }
-        if (SUCCEEDED(hr)) {
-            return true;
+    {
+        ScopedComInit com(COINIT_APARTMENTTHREADED);
+        ComPtr<ITipInvocation> tip;
+        HRESULT hr = CoCreateInstance(kClsidUiHostNoLaunch, nullptr,
+                                      CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER,
+                                      kIidITipInvocation, reinterpret_cast<void**>(tip.Put()));
+        if (SUCCEEDED(hr) && tip) {
+            if (SUCCEEDED(tip->Toggle(GetDesktopWindow()))) {
+                return true;
+            }
         }
     }
-    if (needUninit) {
-        CoUninitialize();
-    }
 
-    // Fallback: launch TabTip.exe directly.
-    const wchar_t* tabTipPath = L"C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe";
-    HINSTANCE res = ShellExecuteW(nullptr, L"open", tabTipPath, nullptr, nullptr, SW_SHOWNORMAL);
+    // Fallback: locate TabTip.exe dynamically via FOLDERID_ProgramFilesCommon.
+    std::wstring tabTipPath = L"C:\\Program Files\\Common Files\\microsoft shared\\ink\\TabTip.exe";
+    PWSTR commonFiles = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFilesCommon, 0, nullptr, &commonFiles)) && commonFiles) {
+        tabTipPath = std::wstring(commonFiles) + L"\\microsoft shared\\ink\\TabTip.exe";
+        CoTaskMemFree(commonFiles);
+    }
+    HINSTANCE res = ShellExecuteW(nullptr, L"open", tabTipPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     if (reinterpret_cast<INT_PTR>(res) > 32) {
         return true;
     }
@@ -897,25 +1099,43 @@ std::wstring GetProcessExeLowerFromHwnd(HWND hwnd) {
     if (!hwnd) {
         return {};
     }
-    DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
-    if (pid == 0) {
+    DWORD topPid = 0;
+    GetWindowThreadProcessId(hwnd, &topPid);
+    if (topPid == 0) {
         return {};
     }
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hProc) {
-        return {};
+
+    // Penetrate UWP ApplicationFrameWindow to resolve the actual CoreWindow host process.
+    const std::wstring topClass = GetWindowClassStr(hwnd);
+    if (topClass == L"ApplicationFrameWindow") {
+        struct UwpSearchCtx {
+            DWORD topPid = 0;
+            std::wstring exeLower;
+        } search;
+        search.topPid = topPid;
+
+        EnumChildWindows(hwnd, [](HWND child, LPARAM lp) -> BOOL {
+            auto* sc = reinterpret_cast<UwpSearchCtx*>(lp);
+            DWORD childPid = 0;
+            GetWindowThreadProcessId(child, &childPid);
+            if (childPid != 0 && childPid != sc->topPid) {
+                if (GetWindowClassStr(child) == L"Windows.UI.Core.CoreWindow") {
+                    std::wstring childExe = GetExeLowerFromPid(childPid);
+                    if (!childExe.empty()) {
+                        sc->exeLower = std::move(childExe);
+                        return FALSE;
+                    }
+                }
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&search));
+
+        if (!search.exeLower.empty()) {
+            return search.exeLower;
+        }
     }
-    wchar_t pathBuf[1024] = {};
-    DWORD size = static_cast<DWORD>(std::size(pathBuf));
-    std::wstring result;
-    if (QueryFullProcessImageNameW(hProc, 0, pathBuf, &size) && size > 0) {
-        std::wstring full(pathBuf, size);
-        const size_t slash = full.find_last_of(L"\\/");
-        result = ToLowerCopy((slash == std::wstring::npos) ? full : full.substr(slash + 1));
-    }
-    CloseHandle(hProc);
-    return result;
+
+    return GetExeLowerFromPid(topPid);
 }
 
 std::wstring GetForegroundProcessExeLower() {
@@ -983,11 +1203,18 @@ bool IsWindowProcessElevated(HWND hwnd) {
     return elevated;
 }
 
+bool IsShellWindowClassName(const std::wstring& className) {
+    return className == L"Progman" ||
+           className == L"WorkerW" ||
+           className == L"Shell_TrayWnd" ||
+           className == L"Shell_SecondaryTrayWnd";
+}
+
 int ScoreVirtualTouchpadWindow(const VirtualTouchpadWindowInfo& info) {
-    const std::wstring topTitleLower = ToLowerCopy(info.topTitle);
-    const std::wstring childTitleLower = ToLowerCopy(info.childTitle);
-    const std::wstring topExeLower = ToLowerCopy(info.topExeLower);
-    const std::wstring childExeLower = ToLowerCopy(info.childExeLower);
+    const std::wstring topTitleLower = ToLowerAscii(info.topTitle);
+    const std::wstring childTitleLower = ToLowerAscii(info.childTitle);
+    const std::wstring topExeLower = ToLowerAscii(info.topExeLower);
+    const std::wstring childExeLower = ToLowerAscii(info.childExeLower);
 
     if (info.topClass == L"ApplicationFrameWindow") {
         if (ContainsVirtualTouchpadKeyword(topTitleLower)) {
@@ -1022,6 +1249,36 @@ void SetCheatSheetToggleHandler(CheatSheetToggleFn fn) {
 
 void SetMouseClickFinishHandler(MouseClickFinishFn fn) {
     g_mouseClickFinishFn = fn;
+}
+
+void SetActionAsyncErrorHandler(ActionAsyncErrorFn fn) {
+    g_actionAsyncErrorFn = fn;
+}
+
+void InitActionExecutor() {
+    std::lock_guard<std::mutex> lock(g_workerMutex);
+    if (!g_workerRunning) {
+        g_workerStopping = false;
+        g_workerRunning = true;
+        g_workerThread = std::thread(InputWorkerLoop);
+    }
+}
+
+void ShutdownActionExecutor() {
+    std::thread toJoin;
+    {
+        std::lock_guard<std::mutex> lock(g_workerMutex);
+        if (!g_workerRunning) {
+            return;
+        }
+        g_workerStopping = true;
+        toJoin = std::move(g_workerThread);
+        g_workerRunning = false;
+    }
+    g_workerCv.notify_all();
+    if (toJoin.joinable()) {
+        toJoin.join();
+    }
 }
 
 bool IsMouseClickAction(ActionType actionType) {
@@ -1120,7 +1377,7 @@ bool ExecuteHotkeyImmediate(const HotkeySpec& hk, HWND foregroundHwnd, std::wstr
 }
 
 bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& outError,
-                   const POINT* clickScreenPt) {
+                   const POINT* clickScreenPt, bool allowElevatedRunCommand) {
     outError.clear();
     switch (rule.actionType) {
     case ActionType::Hotkey: {
@@ -1141,28 +1398,42 @@ bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& o
         }
         LogLine(L"动作通道 [SendInput] " + FormatHotkeyText(rule.hotkey) +
                 L" (elevated=" + std::wstring(elevated ? L"true" : L"false") + L")");
-        const HotkeySpec copy = rule.hotkey;
-        std::thread([copy]() { SendHotkeyWorker(copy); }).detach();
+        QueuedInputTask task;
+        task.kind = QueuedInputTask::Kind::Hotkey;
+        task.hk = rule.hotkey;
+        EnqueueInputTask(task);
         return true;
     }
     case ActionType::CloseWindow: {
-        if (!foregroundHwnd || !IsWindow(foregroundHwnd)) {
-            outError = L"未找到前台窗口";
+        if (!foregroundHwnd || !IsWindow(foregroundHwnd) || IsShellWindowClass(foregroundHwnd)) {
+            outError = L"当前没有可关闭的应用窗口";
+            return false;
+        }
+        if (!IsProcessElevated() && IsWindowProcessElevated(foregroundHwnd)) {
+            outError = L"目标窗口为管理员权限，请点击“以管理员重启”";
             return false;
         }
         return PostMessageW(foregroundHwnd, WM_CLOSE, 0, 0) != FALSE;
     }
     case ActionType::MinimizeWindow: {
-        if (!foregroundHwnd || !IsWindow(foregroundHwnd)) {
-            outError = L"未找到前台窗口";
+        if (!foregroundHwnd || !IsWindow(foregroundHwnd) || IsShellWindowClass(foregroundHwnd)) {
+            outError = L"未找到可最小化的应用窗口";
+            return false;
+        }
+        if (!IsProcessElevated() && IsWindowProcessElevated(foregroundHwnd)) {
+            outError = L"目标窗口为管理员权限，请点击“以管理员重启”";
             return false;
         }
         ShowWindowAsync(foregroundHwnd, SW_MINIMIZE);
         return true;
     }
     case ActionType::ToggleMaximize: {
-        if (!foregroundHwnd || !IsWindow(foregroundHwnd)) {
-            outError = L"未找到前台窗口";
+        if (!foregroundHwnd || !IsWindow(foregroundHwnd) || IsShellWindowClass(foregroundHwnd)) {
+            outError = L"未找到可最大化的应用窗口";
+            return false;
+        }
+        if (!IsProcessElevated() && IsWindowProcessElevated(foregroundHwnd)) {
+            outError = L"目标窗口为管理员权限，请点击“以管理员重启”";
             return false;
         }
         ShowWindowAsync(foregroundHwnd, IsZoomed(foregroundHwnd) ? SW_RESTORE : SW_MAXIMIZE);
@@ -1176,6 +1447,9 @@ bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& o
         if (rule.commandPath.empty()) {
             outError = L"未指定程序路径";
             return false;
+        }
+        if (IsProcessElevated() && !allowElevatedRunCommand) {
+            return LaunchUnelevatedViaShell(rule.commandPath, rule.commandArgs, outError);
         }
         SHELLEXECUTEINFOW sei = {};
         sei.cbSize = sizeof(sei);
@@ -1221,7 +1495,12 @@ bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& o
                           rule.actionType == ActionType::MouseRightDoubleClick);
         LogLine(L"动作通道 [MouseClick] " + ActionTypeDisplayName(rule.actionType) +
                 L" @(" + std::to_wstring(pt.x) + L"," + std::to_wstring(pt.y) + L")");
-        std::thread([pt, rightBtn, dbl]() { SendMouseClickWorker(pt, rightBtn, dbl); }).detach();
+        QueuedInputTask task;
+        task.kind = QueuedInputTask::Kind::MouseClick;
+        task.pt = pt;
+        task.rightButton = rightBtn;
+        task.doubleClick = dbl;
+        EnqueueInputTask(task);
         return true;
     }
     case ActionType::MouseScrollDown:
@@ -1244,7 +1523,11 @@ bool ExecuteAction(const GestureRule& rule, HWND foregroundHwnd, std::wstring& o
         const MouseScrollSpec spec = GetMouseScrollSpec(rule.actionType, 3);
         LogLine(L"动作通道 [MouseScroll] " + ActionTypeDisplayName(rule.actionType) +
                 L" @(" + std::to_wstring(pt.x) + L"," + std::to_wstring(pt.y) + L")");
-        std::thread([pt, spec]() { SendMouseScrollWorker(pt, spec); }).detach();
+        QueuedInputTask task;
+        task.kind = QueuedInputTask::Kind::MouseScroll;
+        task.pt = pt;
+        task.scrollSpec = spec;
+        EnqueueInputTask(task);
         return true;
     }
     }

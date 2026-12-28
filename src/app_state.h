@@ -19,6 +19,7 @@ constexpr UINT WM_TK_SHOW_SETTINGS = WM_APP + 11;
 constexpr UINT WM_TK_TOAST_HIDE = WM_APP + 12;
 constexpr UINT WM_TK_TOGGLE_CHEATSHEET = WM_APP + 14;
 constexpr UINT WM_TK_RESTORE_TINT_HITTEST = WM_APP + 15;
+constexpr UINT WM_TK_ASYNC_ERROR = WM_APP + 16;
 
 struct AppContext {
     HINSTANCE hInstance = nullptr;
@@ -38,13 +39,14 @@ struct AppContext {
     bool holdHintVisible = false;
 
     TriggerChannel activeChannel = TriggerChannel::None;
-    uint32_t activeHoldContactId = 0;
     uint64_t lastChannelFrameMs = 0;
     HWND lastRealFgHwnd = nullptr;
     std::wstring lastRealFgExe;
 
     bool isElevated = false;
     bool globalRulesPausedByEditor = false;
+    bool editorAllowsChannelRecording = false;
+    int editorRecordingFingers = 2;
 
     // Live diagnostic snapshot for Settings canvas
     std::vector<TouchContact> liveContacts;

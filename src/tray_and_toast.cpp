@@ -1,4 +1,5 @@
 #include "tray_and_toast.h"
+#include "ui_draw.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -19,21 +20,6 @@ constexpr wchar_t kToastClassName[] = L"TouchKey_Toast_Window";
 constexpr UINT_PTR kToastTimerId = 9001;
 
 HWND g_toastHwnd = nullptr;
-HICON g_currentTrayIcon = nullptr;
-
-Gdiplus::GraphicsPath* CreateRoundedRectPath(float x, float y, float w, float h, float r) {
-    auto* path = new Gdiplus::GraphicsPath();
-    const float d = r * 2.0f;
-    if (d > w) r = w * 0.5f;
-    if (d > h) r = h * 0.5f;
-    const float dd = r * 2.0f;
-    path->AddArc(x, y, dd, dd, 180.0f, 90.0f);
-    path->AddArc(x + w - dd, y, dd, dd, 270.0f, 90.0f);
-    path->AddArc(x + w - dd, y + h - dd, dd, dd, 0.0f, 90.0f);
-    path->AddArc(x, y + h - dd, dd, dd, 90.0f, 90.0f);
-    path->CloseFigure();
-    return path;
-}
 
 LRESULT CALLBACK ToastWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_TIMER && wParam == kToastTimerId) {
@@ -58,17 +44,17 @@ HICON CreateAppTrayIcon(bool enabled) {
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
         // Matching deep slate-navy squircle
-        Gdiplus::GraphicsPath* bg = CreateRoundedRectPath(1.0f, 1.0f, 30.0f, 30.0f, 7.5f);
+        Gdiplus::GraphicsPath bg;
+        AddRoundedRectPath(bg, 1.0f, 1.0f, 30.0f, 30.0f, 7.5f);
         const Gdiplus::Color topColor = enabled ? Gdiplus::Color(255, 30, 41, 59)
                                                 : Gdiplus::Color(255, 71, 85, 105);
         const Gdiplus::Color botColor = enabled ? Gdiplus::Color(255, 15, 23, 42)
                                                 : Gdiplus::Color(255, 51, 65, 85);
         Gdiplus::LinearGradientBrush bgBrush(Gdiplus::PointF(0.0f, 1.0f), Gdiplus::PointF(32.0f, 31.0f),
                                              topColor, botColor);
-        g.FillPath(&bgBrush, bg);
+        g.FillPath(&bgBrush, &bg);
         Gdiplus::Pen rimPen(Gdiplus::Color(135, 100, 116, 139), 1.0f);
-        g.DrawPath(&rimPen, bg);
-        delete bg;
+        g.DrawPath(&rimPen, &bg);
 
         // Left vertical 3-color trigger bar dots (G / Y / R)
         const float dotX = 9.0f;
@@ -79,10 +65,10 @@ HICON CreateAppTrayIcon(bool enabled) {
             enabled ? Gdiplus::Color(255, 245, 158, 11) : Gdiplus::Color(255, 148, 163, 184),
             enabled ? Gdiplus::Color(255, 239, 68, 68)  : Gdiplus::Color(255, 148, 163, 184),
         };
-        Gdiplus::GraphicsPath* pill = CreateRoundedRectPath(5.0f, 4.8f, 8.0f, 22.4f, 4.0f);
+        Gdiplus::GraphicsPath pill;
+        AddRoundedRectPath(pill, 5.0f, 4.8f, 8.0f, 22.4f, 4.0f);
         Gdiplus::SolidBrush pillBr(Gdiplus::Color(100, 15, 23, 42));
-        g.FillPath(&pillBr, pill);
-        delete pill;
+        g.FillPath(&pillBr, &pill);
         for (int i = 0; i < 3; ++i) {
             Gdiplus::SolidBrush db(dotCols[i]);
             g.FillEllipse(&db, dotX - dotR, dotYs[i] - dotR, dotR * 2.0f, dotR * 2.0f);
@@ -127,7 +113,6 @@ bool InitTrayIcon(HWND ownerHwnd, UINT callbackMsg, HICON icon, const std::wstri
     nid.uCallbackMessage = callbackMsg;
     nid.hIcon = icon;
     wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
-    g_currentTrayIcon = icon;
     Shell_NotifyIconW(NIM_DELETE, &nid);
     return Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
 }
@@ -140,7 +125,6 @@ void UpdateTrayIcon(HWND ownerHwnd, HICON icon, const std::wstring& tip) {
     nid.uFlags = NIF_ICON | NIF_TIP;
     nid.hIcon = icon;
     wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
-    g_currentTrayIcon = icon;
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
@@ -178,70 +162,53 @@ void ShowToastMessage(const std::wstring& text, bool isSuccess, UINT durationMs)
         return;
     }
 
-    const UINT dpi = GetDpiForSystem();
+    const RECT monRc = GetTouchMonitorRect();
+    const int monW = std::max<int>(640, monRc.right - monRc.left);
+    const UINT dpi = GetDpiForMonitorRect(monRc);
     const float scale = static_cast<float>(dpi) / 96.0f;
     const float fontSize = 15.0f * scale;
     const float padX = 24.0f * scale;
     const float padY = 12.0f * scale;
 
-    HDC screenDc = GetDC(nullptr);
-    HDC memDc = CreateCompatibleDC(screenDc);
-
     Gdiplus::FontFamily fontFamily(L"Microsoft YaHei UI");
     Gdiplus::Font font(&fontFamily, fontSize, Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
     Gdiplus::RectF bound;
     {
-        Gdiplus::Graphics tmp(screenDc);
-        tmp.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-        tmp.MeasureString(text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &bound);
+        ScopedReleaseDc screenDc(nullptr, GetDC(nullptr));
+        if (screenDc) {
+            Gdiplus::Graphics tmp(screenDc.Get());
+            tmp.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+            tmp.MeasureString(text.c_str(), -1, &font, Gdiplus::PointF(0, 0), &bound);
+        }
     }
 
-    const int maxW = std::max(200, static_cast<int>(GetSystemMetrics(SM_CXSCREEN) * 0.7f));
+    const int maxW = std::max(200, static_cast<int>(monW * 0.7f));
     const int width = std::clamp(static_cast<int>(std::ceil(bound.Width + padX * 2.0f + 14.0f * scale)),
                                  static_cast<int>(160.0f * scale), maxW);
     const int height = std::max(static_cast<int>(42.0f * scale),
                                 static_cast<int>(std::ceil(bound.Height + padY * 2.0f)));
 
-    BITMAPV5HEADER bi = {};
-    bi.bV5Size = sizeof(BITMAPV5HEADER);
-    bi.bV5Width = width;
-    bi.bV5Height = -height;
-    bi.bV5Planes = 1;
-    bi.bV5BitCount = 32;
-    bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000;
-    bi.bV5GreenMask = 0x0000FF00;
-    bi.bV5BlueMask = 0x000000FF;
-    bi.bV5AlphaMask = 0xFF000000;
-
-    void* bits = nullptr;
-    HBITMAP dib = CreateDIBSection(screenDc, reinterpret_cast<BITMAPINFO*>(&bi),
-                                   DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!dib || !bits) {
-        if (dib) DeleteObject(dib);
-        DeleteDC(memDc);
-        ReleaseDC(nullptr, screenDc);
+    LayeredSurface surface(width, height);
+    if (!surface.Valid()) {
         return;
     }
 
-    HGDIOBJ oldBmp = SelectObject(memDc, dib);
     {
-        Gdiplus::Bitmap bmp(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+        Gdiplus::Bitmap bmp(width, height, width * 4, PixelFormat32bppPARGB, surface.Bits());
         Gdiplus::Graphics g(&bmp);
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
         g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-        Gdiplus::GraphicsPath* pill = CreateRoundedRectPath(
-            1.0f, 1.0f, static_cast<float>(width - 2), static_cast<float>(height - 2),
-            static_cast<float>(height) * 0.48f);
+        Gdiplus::GraphicsPath pill;
+        AddRoundedRectPath(pill, 1.0f, 1.0f, static_cast<float>(width - 2), static_cast<float>(height - 2),
+                           static_cast<float>(height) * 0.48f);
         Gdiplus::SolidBrush bgBrush(Gdiplus::Color(232, 24, 28, 36));
-        g.FillPath(&bgBrush, pill);
+        g.FillPath(&bgBrush, &pill);
         Gdiplus::Pen borderPen(isSuccess ? Gdiplus::Color(180, 68, 178, 255)
                                          : Gdiplus::Color(160, 240, 145, 70),
                                1.5f * scale);
-        g.DrawPath(&borderPen, pill);
-        delete pill;
+        g.DrawPath(&borderPen, &pill);
 
         // Status dot
         const float dotSize = 9.0f * scale;
@@ -264,24 +231,11 @@ void ShowToastMessage(const std::wstring& text, bool isSuccess, UINT durationMs)
         g.DrawString(text.c_str(), -1, &font, textRect, &fmt, &textBrush);
     }
 
-    const int screenW = GetSystemMetrics(SM_CXSCREEN);
-    POINT dstPos = {(screenW - width) / 2, static_cast<int>(28.0f * scale)};
-    POINT srcPos = {0, 0};
-    SIZE wndSize = {width, height};
-    BLENDFUNCTION bf = {};
-    bf.BlendOp = AC_SRC_OVER;
-    bf.SourceConstantAlpha = 255;
-    bf.AlphaFormat = AC_SRC_ALPHA;
-
-    UpdateLayeredWindow(g_toastHwnd, screenDc, &dstPos, &wndSize, memDc, &srcPos, 0, &bf, ULW_ALPHA);
+    const POINT dstPos = {monRc.left + (monW - width) / 2, monRc.top + static_cast<int>(28.0f * scale)};
+    surface.Commit(g_toastHwnd, dstPos, 255);
     ShowWindow(g_toastHwnd, SW_SHOWNOACTIVATE);
     SetWindowPos(g_toastHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetTimer(g_toastHwnd, kToastTimerId, durationMs, nullptr);
-
-    SelectObject(memDc, oldBmp);
-    DeleteObject(dib);
-    DeleteDC(memDc);
-    ReleaseDC(nullptr, screenDc);
 }
 
 void DestroyToastWindow() {

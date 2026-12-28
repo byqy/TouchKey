@@ -283,12 +283,14 @@ bool UpdateJoystickHintState(bool currentlyVisible,
 RecognitionResult EvaluateCompletedStroke(const CompletedStroke& stroke,
                                           const std::wstring& foregroundExeLower,
                                           const std::vector<GestureRule>& rules,
-                                          float minScore = 0.72f);
+                                          float minScore = 0.72f,
+                                          bool computeDiagnosticHint = true);
 
 RecognitionResult EvaluateGesture(int fingerCount,
                                   const std::vector<Point2D>& stroke,
                                   const std::wstring& foregroundExeLower,
                                   const std::vector<GestureRule>& rules,
-                                  float minScore = 0.72f);
+                                  float minScore = 0.72f,
+                                  bool computeDiagnosticHint = true);
 
 } // namespace touchkey

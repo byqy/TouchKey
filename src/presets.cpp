@@ -1,4 +1,5 @@
 #include "presets.h"
+#include "str_util.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -6,20 +7,11 @@
 #include <windows.h>
 
 #include <algorithm>
-#include <cwctype>
 #include <string>
 
 namespace touchkey {
 
 namespace {
-
-std::wstring ToLowerAscii(const std::wstring& s) {
-    std::wstring out = s;
-    for (auto& ch : out) {
-        ch = static_cast<wchar_t>(std::towlower(ch));
-    }
-    return out;
-}
 
 GestureRule MakeChannelShapeRule(const wchar_t* name,
                                  TriggerChannel ch,
@@ -55,6 +47,21 @@ GestureRule MakeChannelDirRule(const wchar_t* name,
     r.direction = dir;
     r.actionType = act;
     r.hotkey = hk;
+    return r;
+}
+
+GestureRule MakeChannelTapRule(const wchar_t* name,
+                               TriggerChannel ch,
+                               int fingerCount,
+                               bool doubleTap,
+                               ActionType act) {
+    GestureRule r;
+    r.name = name;
+    r.enabled = true;
+    r.fingerCount = fingerCount;
+    r.triggerChannel = ch;
+    r.kind = doubleTap ? GestureKind::DoubleTap : GestureKind::Tap;
+    r.actionType = act;
     return r;
 }
 
@@ -153,6 +160,15 @@ const std::vector<PresetRuleTemplate>& GetCommonPresetCatalog() {
         {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"最小化窗口", TriggerChannel::Red, BuiltinShapeType::ShapeM, false, {}, ActionType::MinimizeWindow)},
         {L"红键 · 窗口与系统控制", true, MakeChannelShapeRule(L"关闭当前窗口", TriggerChannel::Red, BuiltinShapeType::ShapeW, false, {false, true, false, false, VK_F4})},
         {L"红键 · 窗口与系统控制", true, MakeChannelDirRule(L"锁定屏幕", TriggerChannel::Red, DirectionType::Down, ActionType::Hotkey, {false, false, false, true, 'L'}, 2)},
+
+        // 鼠标 · 点击与自然滚动 (7 rules, defaultChecked=false, zero conflict with all 39 rules above)
+        {L"鼠标 · 点击与自然滚动", false, MakeChannelTapRule(L"左键单击", TriggerChannel::Yellow, 1, false, ActionType::MouseLeftClick)},
+        {L"鼠标 · 点击与自然滚动", false, MakeChannelTapRule(L"左键双击", TriggerChannel::Yellow, 1, true, ActionType::MouseLeftDoubleClick)},
+        {L"鼠标 · 点击与自然滚动", false, MakeChannelTapRule(L"右键单击", TriggerChannel::Yellow, 2, false, ActionType::MouseRightClick)},
+        {L"鼠标 · 点击与自然滚动", false, MakeChannelDirRule(L"向下滚动", TriggerChannel::Yellow, DirectionType::Up, ActionType::MouseScrollDown, {}, 1)},
+        {L"鼠标 · 点击与自然滚动", false, MakeChannelDirRule(L"向上滚动", TriggerChannel::Yellow, DirectionType::Down, ActionType::MouseScrollUp, {}, 1)},
+        {L"鼠标 · 点击与自然滚动", false, MakeChannelDirRule(L"向右滚动", TriggerChannel::Yellow, DirectionType::Left, ActionType::MouseScrollRight, {}, 1)},
+        {L"鼠标 · 点击与自然滚动", false, MakeChannelDirRule(L"向左滚动", TriggerChannel::Yellow, DirectionType::Right, ActionType::MouseScrollLeft, {}, 1)},
     };
     return kCatalog;
 }
@@ -189,6 +205,22 @@ bool HasSameGestureAndScope(const AppConfig& cfg, const GestureRule& candidate) 
         }
     }
     return false;
+}
+
+int FindConflictingRuleIndex(const AppConfig& cfg, const GestureRule& candidate, int excludeIndex) {
+    for (size_t i = 0; i < cfg.rules.size(); ++i) {
+        if (excludeIndex >= 0 && static_cast<int>(i) == excludeIndex) {
+            continue;
+        }
+        const auto& r = cfg.rules[i];
+        if (!r.enabled) {
+            continue;
+        }
+        if (SameGestureAndScope(r, candidate)) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
 }
 
 size_t InsertRuleAfterSameChannel(std::vector<GestureRule>& rules, GestureRule rule) {

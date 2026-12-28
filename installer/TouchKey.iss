@@ -1,7 +1,11 @@
-﻿[Setup]
+﻿#ifndef MyAppVersion
+#define MyAppVersion "1.2.0"
+#endif
+
+[Setup]
 AppId={{7D5E8B3A-4C91-4E2A-9F1B-8A3D6E2C5F01}
 AppName=TouchKey
-AppVersion=1.0.0
+AppVersion={#MyAppVersion}
 AppPublisher=TouchKey
 DefaultDirName={localappdata}\TouchKey
 DefaultGroupName=TouchKey
@@ -16,6 +20,7 @@ SolidCompression=yes
 WizardStyle=modern
 AppMutex=Local\TouchKey_SingleInstance_Mutex
 CloseApplications=yes
+CloseApplicationsFilter=*.exe
 SetupIconFile=..\assets\touchkey.ico
 UninstallDisplayIcon={app}\TouchKey.exe
 

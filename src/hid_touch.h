@@ -50,6 +50,7 @@ public:
     ~HidTouchParser() = default;
 
     bool Register(HWND messageHwnd);
+    void HandleDeviceChange(WPARAM wParam, LPARAM lParam);
     bool HandleRawInput(LPARAM lParam, uint64_t timestampMs, std::vector<TouchFrame>& outFrames);
 
     bool HasDetectedTouchDevice() const { return detectedTouchDevice_; }
@@ -57,6 +58,7 @@ public:
     std::wstring LastError() const { return lastError_; }
 
     void ResetAssemblers();
+    static float NormalizeAxisValueForTest(ULONG rawValue, int32_t logicalMin, int32_t logicalMax, uint16_t bitSize, bool isSigned);
 
 private:
     struct AxisRange {
@@ -83,6 +85,7 @@ private:
         std::vector<uint8_t> preparsedData;
         uint16_t contactCountLink = 0;
         bool hasContactCount = false;
+        ULONG maxUsageLen = 16;
         std::vector<ContactSlotLayout> slots;
         std::wstring deviceName;
         HidFrameAssembler assembler;
@@ -94,6 +97,8 @@ private:
 
     std::unordered_map<HANDLE, DeviceTouchLayout> layouts_;
     std::vector<uint8_t> rawInputBuffer_;
+    std::vector<uint16_t> usageScratch_;
+    std::vector<RawContactSlot> parsedSlots_;
     bool detectedTouchDevice_ = false;
     std::wstring lastDeviceSummary_ = L"等待触控上报...";
     std::wstring lastError_;

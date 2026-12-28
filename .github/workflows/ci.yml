@@ -1,0 +1,19 @@
+name: Build and Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run unit tests
+        shell: pwsh
+        run: .\build.ps1 -SkipInstaller
+      - name: Run unit tests with AddressSanitizer
+        shell: pwsh
+        run: .\build.ps1 -SkipInstaller -Asan
